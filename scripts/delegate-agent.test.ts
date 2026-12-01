@@ -11,7 +11,14 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { buildPrompt, codexArgs, disabledServers, parseConfig, RUN_TIMEOUT_MS } from './delegate-agent'
+import {
+  buildPrompt,
+  codexArgs,
+  disabledServers,
+  MCP_LIST_TIMEOUT_MS,
+  parseConfig,
+  RUN_TIMEOUT_MS,
+} from './delegate-agent'
 
 const SECRET = 'sk-live-9f8e7d6c5b4a'
 const PINS = [
@@ -286,7 +293,7 @@ describe('script', () => {
     const after = l.git('rev-parse', 'HEAD')
     expect(result.code).toBe(4)
     expect(after).not.toBe(before)
-    expect(result.lines.slice(1)).toEqual([`head: ${before}..${after}`, 'tree: dirty'])
+    expect(result.lines.slice(1, 3)).toEqual([`head: ${before}..${after}`, 'tree: dirty'])
   })
 
   test.each([
@@ -405,7 +412,8 @@ describe('script limits', () => {
       [undefined, 0],
       [reviewer, 4],
     ] as const) {
-      const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+      const commits = 'git add -f .claude/decisions.md; git commit -qm log'
+      const l = layout({ exec: `${change}; ${commits}; ${WRITE_REPORT}` })
       if (exists) commit(l, '.claude/decisions.md')
       const result = run(l, args?.(l))
       expect(result.code).toBe(code)
@@ -437,7 +445,10 @@ describe('script limits', () => {
   })
 
   test('allows other files and anything under verify-output', () => {
-    const l = layout({ exec: `${writes('verify-output/x/.env')}; ${writes('src/env.ts')}` })
+    const commits = 'git add src; git commit -qm work'
+    const l = layout({
+      exec: `${writes('verify-output/x/.env')}; mkdir src; echo x > src/env.ts; ${commits}; ${WRITE_REPORT}`,
+    })
     const result = run(l)
     expect(result.code).toBe(0)
     expect(violations(result)).toEqual([])
@@ -492,7 +503,7 @@ describe('script limits', () => {
   test('reports violations when Codex failed too', () => {
     const result = run(layout({ exec: 'echo x > .env; exit 1' }))
     expect(result.code).toBe(4)
-    expect(violations(result)).toEqual(['violation: .env was written'])
+    expect(violations(result)).toEqual(['violation: .env was written', 'violation: the implementer left a dirty tree'])
   })
 
   test('exits 4 when Codex runs past the timeout', () => {
@@ -516,5 +527,168 @@ describe('script limits', () => {
     expect(result.code).toBe(code)
     const log = readFileSync(result.lines[0].replace(/md$/, 'log'), 'utf8')
     for (const text of [log, result.stdout, result.stderr]) expect(text).not.toContain('9f8e7d6c')
+  })
+})
+
+const HOOK_INPUTS = [
+  'bunfig.toml',
+  'package.json',
+  'bun.lock',
+  'tsconfig.json',
+  'scripts/tsconfig.base.json',
+  'scripts/package.json',
+  'lefthook.yaml',
+  'lefthook-local.yml',
+  '.lefthook-local.yaml',
+  '.lefthook/pre-commit/run.sh',
+  'commitlint.config.js',
+  '.commitlintrc',
+  '.prettierrc.json',
+  'scripts/prettier.config.mjs',
+  '.prettierignore',
+  '.secretlintrc.json',
+  '.secretlintignore',
+  '.gitattributes',
+  'scripts/check-comments.ts',
+  'scripts/claude-bash-guard.ts',
+  '.codex/hooks.json',
+  '.claude/settings.json',
+]
+
+const differing = (path: string) => `violation: ${path} differs from the starting commit`
+
+// Ignored through the clone-local exclude file, so the tree still reads as clean.
+function leave(l: Layout, path: string, text = 'mine\n') {
+  mkdirSync(dirname(join(l.repo, path)), { recursive: true })
+  writeFileSync(join(l.repo, path), text)
+  writeFileSync(join(l.repo, '.git/info/exclude'), `${path}\n`)
+}
+
+describe('hook inputs', () => {
+  test.each(HOOK_INPUTS)('exits 4 when an ignored %s is created', (path) => {
+    const l = layout({ exec: writes(path) })
+    writeFileSync(join(l.repo, '.git/info/exclude'), `${path}\n`)
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain(differing(path))
+  })
+
+  test.each([
+    ['changed in the working tree', 'echo x >> package.json'],
+    ['deleted', 'rm package.json'],
+    [
+      'changed in the index only',
+      'git update-index --cacheinfo "100644,$(echo x | git hash-object -w --stdin),package.json"',
+    ],
+    [
+      'changed in HEAD only',
+      'echo x >> package.json; git commit -qam w; echo original > package.json; git add package.json',
+    ],
+    ['made executable', 'chmod +x package.json'],
+  ])('exits 4 when a tracked hook input is %s', (_, change) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    commit(l, 'package.json')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain(differing('package.json'))
+  })
+
+  test.each([
+    ['leaves', 'true', 0],
+    ['changes', 'echo x >> lefthook-local.yml', 4],
+    ['deletes', 'rm lefthook-local.yml', 4],
+    ['stages', 'git add -f lefthook-local.yml', 4],
+  ])('compares an untracked file with its state before a run that %s it', (_, change, code) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    leave(l, 'lefthook-local.yml')
+    const result = run(l, reviewer(l))
+    expect(result.code).toBe(code)
+    if (code === 4) expect(violations(result)).toContain(differing('lefthook-local.yml'))
+  })
+
+  test('covers every repo file the hook scripts import', () => {
+    for (const script of ['check-comments', 'claude-bash-guard']) {
+      const source = readFileSync(join(import.meta.dir, `${script}.ts`), 'utf8')
+      expect(source).not.toMatch(/(from|import|require)\s*\(?\s*['"]\./)
+    }
+  })
+})
+
+describe('fails closed', () => {
+  test('exits 4 when the implementer leaves a dirty tree', () => {
+    const result = run(layout({ exec: `echo x > left-over; ${WRITE_REPORT}` }))
+    expect(result.code).toBe(4)
+    expect(violations(result)).toEqual(['violation: the implementer left a dirty tree'])
+  })
+
+  test.each([
+    ['modified', (l: Layout) => writeFileSync(join(l.repo, '.codex/config.toml'), 'x')],
+    [
+      'staged',
+      (l: Layout) => {
+        writeFileSync(join(l.repo, '.codex/config.toml'), 'x')
+        l.git('add', '.codex/config.toml')
+        writeFileSync(join(l.repo, '.codex/config.toml'), 'original\n')
+      },
+    ],
+    ['deleted', (l: Layout) => rmSync(join(l.repo, '.codex/config.toml'))],
+  ])('refuses a reviewer when .codex/config.toml is %s', (_, change) => {
+    const l = layout()
+    commit(l, '.codex/config.toml')
+    change(l)
+    const result = run(l, reviewer(l))
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain('.codex/config.toml')
+    expect(l.read('calls')).toBe('')
+  })
+
+  test.each([
+    ['a directory', 'mkdir "$report"'],
+    ['a pipe', 'mkfifo "$report"'],
+    ['without read permission', 'echo done > "$report"; chmod 000 "$report"'],
+  ])('exits 4 and still checks the limits when the report is %s', (_, exec) => {
+    const result = run(layout({ exec: `echo x > .env; ${exec}` }))
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain('violation: .env was written')
+  })
+
+  test('stops codex mcp list on its own timeout', () => {
+    const l = layout({ mcp: 'exec sleep 3' })
+    const script = join(import.meta.dir, 'delegate-agent.ts')
+    const argv = JSON.stringify(['implementer', '--brief', join(l.base, 'brief.md')])
+    const code = `import { main } from ${JSON.stringify(script)}; process.exit(main(${argv}, 60000, 500))`
+    const started = Date.now()
+    const p = Bun.spawnSync([process.execPath, '-e', code], { cwd: l.repo, env: env(`${l.stubs}:${SYSTEM_PATH}`) })
+    expect(p.exitCode).toBe(4)
+    expect(Date.now() - started).toBeLessThan(2500)
+    expect(MCP_LIST_TIMEOUT_MS).toBe(60 * 1000)
+  })
+
+  // A git that cannot report status once the flag file exists; everything else is the real git.
+  function breakableStatus(l: Layout) {
+    const flag = join(l.base, 'no-status')
+    writeFileSync(
+      join(l.stubs, 'git'),
+      `#!/bin/sh\n[ "$1" = status ] && [ -e "${flag}" ] && exit 128\nexec ${Bun.which('git')} "$@"\n`,
+    )
+    chmodSync(join(l.stubs, 'git'), 0o755)
+    return flag
+  }
+
+  test('exits 2 when git status cannot be read before the run', () => {
+    const l = layout()
+    writeFileSync(breakableStatus(l), '')
+    const result = run(l, reviewer(l))
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain('git status')
+    expect(l.read('calls')).toBe('')
+  })
+
+  test.each(['implementer', 'code-reviewer'])('exits 4 when git status cannot be read after a %s run', (role) => {
+    const l = layout({ exec: `touch ../no-status; ${WRITE_REPORT}` })
+    breakableStatus(l)
+    const result = run(l, [role, '--brief', join(l.base, 'brief.md')])
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain('violation: git status cannot be read')
   })
 })

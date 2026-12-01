@@ -41,10 +41,21 @@ export function hasSensitiveName(path: string): boolean {
   return SENSITIVE_COMPOUNDS.some((w) => squashed.includes(w))
 }
 
+// What the git hooks and the Bash guard hook run or read as config; delegate-agent.ts watches these too.
+export const HOOK_FILES: RegExp[] = [
+  /(^|\/)(bunfig\.toml|package\.(json|yaml)|bun\.lockb?|(ts|js)config[^/]*\.json)$/i,
+  /(^|\/)(lefthook[^/]*\.(ya?ml|toml|jsonc?)$|\.lefthook)/i,
+  /(^|\/)(commitlint\.config\.|\.commitlintrc|prettier\.config\.|\.prettierrc|\.secretlintrc)[^/]*$/i,
+  /(^|\/)\.(prettierignore|secretlintignore|gitattributes)$/i,
+  /^scripts\/(check-comments(\.test)?|claude-bash-guard)\.ts$/i,
+  /^\.claude\/settings\.json$/i,
+  /^\.codex\/hooks\.json$/i,
+]
+
 // TODO(stack): add this project's security-critical paths (e.g. auth/permission modules, the DB context, the router).
 export const TIER2_PATHS: RegExp[] = [
+  ...HOOK_FILES,
   /^\.github\//i,
-  /^lefthook\.ya?ml$/i,
   /^scripts\/(risk-tier(\.test)?\.ts|test-gate\.sh|claude-bash-guard\.ts)$/i,
   /^\.claude\/settings(\.local)?\.json$/i,
   // Where the CI sync sends its token: the script and the config that names the server.

@@ -44,14 +44,14 @@ One script, `scripts/delegate-agent.ts <role> --brief <file>`, called by the mai
 - always passes `--ignore-rules`, because a member's own execpolicy rules can run commands outside the sandbox;
 - disables every MCP server except `codegraph` and `serena` (`-c mcp_servers.<name>.enabled=false`; Codex fails to start when the flag names a server that does not exist, so it is passed only for servers found by `codex mcp list --json`), so Plane and a member's personal servers are unavailable; `serena` keeps only its read tools, and an unreadable server list stops the run;
 - writes the final report to a file with `-o`, the only thing the main session reads;
-- refuses before Codex starts (exit 2) an uncommitted `.codex/config.toml`, and for `implementer` a dirty tree, `main`, `dev` or a detached HEAD;
-- stops a run after 30 minutes;
-- checks the checkout after the run, whether or not Codex succeeded, and prints a `violation:` line for each broken limit: a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to `.env*` (`implementer` may write `.claude/decisions.md`), a changed guard or hook file, a changed branch, `main` or `dev`, rewritten history, or a reviewer changing `HEAD` or `git status`;
-- exits 3 when the role is not delegated, and 4 when Codex is missing, fails, is out of quota, writes no report or breaks a limit. On 3 the main session uses the Claude agent and says so; on 4 it inspects the checkout and the violations first.
+- refuses before Codex starts (exit 2) a `.codex/config.toml` differing from `HEAD` in the working tree or index, an unreadable `git status`, and for `implementer` a dirty tree, `main`, `dev` or a detached HEAD;
+- stops a run after 30 minutes, and `codex mcp list` after 60 seconds;
+- checks the checkout after the run, whether or not Codex succeeded, and prints a `violation:` line for each broken limit: a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to `.env*` (`implementer` may write `.claude/decisions.md`), a hook file (`HOOK_FILES` in `scripts/risk-tier.ts`) created, deleted or changed in the working tree, index or `HEAD`, a changed branch, `main` or `dev`, rewritten history, an `implementer` leaving a dirty tree, a reviewer changing `HEAD` or `git status`, or an unreadable `git status` (`.env*` writes under `verify-output/` are not checked);
+- exits 3 when the role is not delegated, and 4 when Codex is missing, fails, is out of quota, writes no readable report or breaks a limit, and on any other error once Codex has started. On 3 the main session uses the Claude agent and says so; on 4 it inspects the checkout and the violations first.
 
 Codex only commits locally, by requesting to run `git commit` outside the sandbox; the prompt tells it to, or it does not ask. Push and PR stay with the main session.
 
-What this does and does not protect (spike, 2026-12-01): `.git` and the network stay closed inside the sandbox and the bash guard still refuses forbidden `git` commands. Approval of a request to leave the sandbox is a model's judgment, not a rule, and was only tested with a commit. An approved commit runs the Lefthook hooks outside the sandbox, including a `lefthook.yml` the same run edited. The checks after a run only detect; the full list of residual risks is in `docs/process/lifecycle.md` § Delegating to Codex.
+What this does and does not protect (spike, 2026-12-01): `.git` and the network stay closed inside the sandbox and the bash guard still refuses forbidden `git` commands. Approval of a request to leave the sandbox is a model's judgment, not a rule, and was only tested with a commit. Any config or script a hook runs is code run outside the sandbox: an approved commit runs it, including what the same run edited, before the checks after the run. Those checks only detect; the full list of residual risks is in `docs/process/lifecycle.md` § Delegating to Codex.
 
 ### Opt-in
 
@@ -59,7 +59,8 @@ Delegation is on only when `.claude/delegate.json` exists (which roles go to Cod
 
 ### Gates and documents
 
-- The script and `.claude/delegate.json` are tier 2 in `scripts/risk-tier.ts` and human-gated.
+- The script and `.claude/delegate.json` are tier 2 in `scripts/risk-tier.ts` and human-gated. The hook files are tier 2.
+- The main session runs the script in the background and waits, since a killed script runs no checks. After a violation it reads the changed files before running anything that goes through a hook.
 - Update `AGENTS.md`, `docs/process/lifecycle.md` (§ Risk Tiers, § Gates Between Stages), `docs/process/decisions.md`. The project rule must say it overrides a member's "implementer runs on Sonnet" default.
 - Code is sent to OpenAI; adopting teams enable this knowingly.
 

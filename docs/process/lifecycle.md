@@ -251,7 +251,7 @@ Off unless `.claude/delegate.json` exists; without it everything runs on Claude.
 
 If `scripts/risk-tier.ts` reports tier 2 for commits Codex made, the tier 2 reviews apply to them. The Codex review adds findings; it never replaces the Opus verdict. No other role is delegated.
 
-**Never delegate** a task that edits `.claude/` (other than `.claude/decisions.md`), `.codex/`, `.agents/`, `node_modules`, `.env*`, `lefthook.yml` or `scripts/claude-bash-guard.ts`: the run would end in exit 4.
+**Never delegate** a task that edits `.claude/` (other than `.claude/decisions.md`), `.codex/`, `.agents/`, `node_modules`, `.env*` or a hook file (the `HOOK_FILES` list in `scripts/risk-tier.ts`: configs and scripts a git or Bash guard hook runs or reads, including every `package.json` and `tsconfig*.json`): the run would end in exit 4.
 
 **The call.** The main session runs it itself, with no Claude subagent around it:
 
@@ -260,6 +260,7 @@ bun scripts/delegate-agent.ts <implementer|code-reviewer|business-analyst> --bri
 ```
 
 - The brief is the one the Claude agent would get.
+- Run it with the Bash tool's `run_in_background` and wait for it to finish. A killed script runs no checks.
 - `implementer` needs a clean tree and a branch other than `main` or `dev`. It only commits locally, through a request to leave the sandbox that is approved automatically; its sandbox has no network access. Push and PR stay with the main session.
 - Reviewers are read-only.
 - A run is stopped after 30 minutes. Do not write to the watched paths below while it runs: the write is counted against the run.
@@ -268,26 +269,35 @@ bun scripts/delegate-agent.ts <implementer|code-reviewer|business-analyst> --bri
 | Exit | Meaning | Then |
 |---|---|---|
 | 0 | Report written, no violation found | Read the report |
-| 2 | Refused before Codex started: usage, config, brief or checkout state | Fix what the message names, or use the Claude agent and say so |
+| 2 | Refused before Codex started: usage, config, brief or checkout state, including an unreadable `git status` | Fix what the message names, or use the Claude agent and say so |
 | 3 | Role not delegated | Use the Claude agent and say so |
 | 4 | Codex missing, failed, out of quota, timed out, wrote no report, or broke a limit | **Inspect first**, then use the Claude agent and say so |
 
 **After exit 4**, before any fallback, read the `violation:` lines, `head:`, `tree:` and the log (the report path with `.log`): an `implementer` may have left commits or edits. A violation is never ignored, even when the report looks good: find out what was written, and undo it or take it to the human who owns the area.
+
+**After a violation**, look at the changed files with the Read tool first, and run no further command that goes through a hook (any Bash call, any commit) until you have. A planted `bunfig.toml` is loaded by `bun` when it runs the Bash guard hook.
 
 **What a run is held to**
 
 - `--ignore-rules`, never a `--dangerously-*` flag; `-s read-only` with no approvals for reviewers, `workspace-write` for `implementer`.
 - Pinned over the member's Codex config: no sandbox network access, no extra writable roots, no `notify` program, only core environment variables for shell commands.
 - Every MCP server `codex mcp list` reports is off except `codegraph` and `serena`, and `serena` keeps only read tools. If the list cannot be read, Codex is not started.
-- An uncommitted `.codex/config.toml` refuses the run.
-- Violations, checked after the run: a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to a `.env*` file (`implementer` may write `.claude/decisions.md`); a difference from the starting commit in the Bash guard, `.codex/hooks.json`, `lefthook.yml` or `.claude/settings.json`; a changed current branch, `main` or `dev`; a starting commit no longer in `HEAD`'s history; for a reviewer, a changed `HEAD` or `git status`. So a reviewer run exits 4 while, for example, `lefthook.yml` or the guard has uncommitted edits.
+- A `.codex/config.toml` whose working tree or index copy differs from `HEAD` (untracked and ignored included) refuses the run.
+- `codex mcp list` is stopped after 60 seconds.
+- Violations, checked after the run:
+  - a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to a `.env*` file, except under `verify-output/` (`implementer` may write `.claude/decisions.md`);
+  - a hook file created, deleted or changed in the working tree, the index or `HEAD`, compared with the starting commit, or, for a file not in that commit, with its state before the run;
+  - a changed current branch, `main` or `dev`; a starting commit no longer in `HEAD`'s history;
+  - for `implementer`, a dirty tree; for a reviewer, a changed `HEAD` or `git status`;
+  - an unreadable `git status`, or a check that cannot run.
+- So a reviewer run exits 4 while, for example, `lefthook.yml` or the guard has uncommitted edits.
 
 **Residual risks**
 
 - Approval of a request to leave the sandbox is a model's judgment, not a rule, and was only tested with a commit.
-- An approved commit runs the Lefthook hooks outside the sandbox, including a `lefthook.yml` the same run edited.
-- The violation checks detect after the run; they prevent and undo nothing.
-- Not detected: deletion of a `.env*` file outside the watched directories, writes through a symlink that leaves the tree, writes by a process that outlives Codex. A reviewer run does not notice uncommitted edits to a committed `.codex/config.toml`, and nothing checks that `.claude/decisions.md` was only appended to.
+- Any config or script a hook runs is code run outside the sandbox. An approved commit runs it, including what the same run edited, **before** the checks after the run.
+- The violation checks only detect, after the run; they prevent and undo nothing.
+- Not detected: `.env*` writes under `verify-output/`, changes inside `.git/` other than the index, `HEAD` and the watched branches, hook files under `verify-output/`, deletion of a `.env*` file outside the watched directories, writes through a symlink that leaves the tree, writes by a process that outlives Codex. Nothing checks that `.claude/decisions.md` was only appended to.
 - Codex inherits the caller's environment variables, including any tokens.
 - Tools from Codex plugins or connectors were not checked.
 

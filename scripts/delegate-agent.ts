@@ -11,11 +11,13 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   rmSync,
   writeFileSync,
   writeSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { HOOK_FILES } from './risk-tier'
 
 const ROLES = ['implementer', 'code-reviewer', 'business-analyst'] as const
 export type Role = (typeof ROLES)[number]
@@ -26,6 +28,7 @@ const KEPT_SERVERS = ['codegraph', 'serena']
 const SERVER_NAME = /^[A-Za-z0-9_-]+$/
 const PROTECTED_BRANCHES = ['main', 'dev']
 export const RUN_TIMEOUT_MS = 30 * 60 * 1000
+export const MCP_LIST_TIMEOUT_MS = 60 * 1000
 const PROJECT_CONFIG = '.codex/config.toml'
 
 // A member's own Codex config must not open the sandbox, run a notify program or pass its environment on.
@@ -40,9 +43,8 @@ const SERENA_READ_TOOLS =
   'mcp_servers.serena.enabled_tools=' +
   '["find_symbol","get_symbols_overview","find_declaration","find_referencing_symbols","search_for_pattern"]'
 
-// What a run must leave alone: these run, or steer a later run, outside the sandbox.
+// What a run must leave alone, with HOOK_FILES: these run, or steer a later run, outside the sandbox.
 const WATCHED_DIRS = ['.claude', '.codex', '.agents', 'node_modules']
-const GUARDED_FILES = ['scripts/claude-bash-guard.ts', '.codex/hooks.json', 'lefthook.yml', '.claude/settings.json']
 const WATCHED_REFS = ['refs/heads/main', 'refs/heads/dev']
 // The implementer's agent file requires entries here, so writing it is not a violation for that role.
 const DECISION_LOG = '.claude/decisions.md'
@@ -128,8 +130,14 @@ class Stop extends Error {
 }
 
 function git(cwd: string, ...args: string[]): string | undefined {
-  const r = spawnSync('git', args, { cwd, encoding: 'utf8' })
+  const r = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256 << 20 })
   return r.status === 0 ? r.stdout.trim() : undefined
+}
+
+function mustGit(cwd: string, ...args: string[]): string {
+  const out = git(cwd, ...args)
+  if (out === undefined) throw new Error(`git ${args[0]} failed`)
+  return out
 }
 
 function readArgs(argv: string[]) {
@@ -163,9 +171,17 @@ function readBrief(path: string): string {
 
 // Fails closed: without the server list Codex is not started, since nothing could be disabled.
 // Nothing codex mcp list prints is logged: it holds the servers' environment values.
-function runCodex(root: string, role: Role, prompt: string, report: string, log: number, timeout: number): boolean {
+function runCodex(
+  root: string,
+  role: Role,
+  prompt: string,
+  report: string,
+  log: number,
+  timeout: number,
+  listTimeout: number,
+): boolean {
   const limits = { cwd: root, timeout, killSignal: 'SIGKILL' } as const
-  const list = spawnSync('codex', ['mcp', 'list', '--json'], { ...limits, encoding: 'utf8' })
+  const list = spawnSync('codex', ['mcp', 'list', '--json'], { ...limits, timeout: listTimeout, encoding: 'utf8' })
   let names: string[]
   try {
     if (list.status !== 0) throw new Error(list.error?.message ?? `exit status ${list.status}`)
@@ -181,19 +197,89 @@ function runCodex(root: string, role: Role, prompt: string, report: string, log:
     stdio: ['pipe', log, log],
   })
   if (run.error) writeSync(log, `${run.error.message}\n`)
-  return run.status === 0 && existsSync(report) && readFileSync(report, 'utf8').trim() !== ''
+  // Only a regular file is read: reading a pipe left in its place would never return.
+  const written = lstatSync(report, { throwIfNoEntry: false })?.isFile() === true
+  return run.status === 0 && written && readFileSync(report, 'utf8').trim() !== ''
 }
 
 const claudeEntries = (root: string): string[] =>
   existsSync(join(root, '.claude')) ? readdirSync(join(root, '.claude')).map((name) => `.claude/${name}`) : []
+
+type States = Map<string, string>
+
+const isHookFile = (path: string) => HOOK_FILES.some((pattern) => pattern.test(path))
+
+// Reads `ls-tree -r -z` and `ls-files -s -z` alike: "<mode> [type] <hash> [stage]\t<path>".
+function listed(root: string, ...args: string[]): States {
+  const states: States = new Map()
+  for (const entry of mustGit(root, ...args)
+    .split('\0')
+    .filter(Boolean)) {
+    const tab = entry.indexOf('\t')
+    const path = entry.slice(tab + 1)
+    if (!isHookFile(path)) continue
+    const fields = entry.slice(0, tab).split(' ')
+    const stage = args[0] === 'ls-files' ? fields[2] : '0'
+    const state = `${fields[0]} ${args[0] === 'ls-files' ? fields[1] : fields[2]}${stage === '0' ? '' : ` stage ${stage}`}`
+    states.set(path, states.has(path) ? `${states.get(path)}, ${state}` : state)
+  }
+  return states
+}
+
+const treeStates = (root: string, commit: string) => listed(root, 'ls-tree', '-r', '-z', '--full-tree', commit)
+const indexStates = (root: string) => listed(root, 'ls-files', '-s', '-z')
+
+function fileState(root: string, path: string): string {
+  const stat = lstatSync(join(root, path))
+  if (stat.isSymbolicLink()) return `120000 ${readlinkSync(join(root, path))}`
+  if (!stat.isFile()) return 'not a file'
+  return `${stat.mode & 0o100 ? '100755' : '100644'} ${mustGit(root, 'hash-object', '--', path)}`
+}
+
+// Walks the disk, not git, so ignored files count; node_modules is covered by writtenSince.
+function treeFiles(root: string, dir = ''): string[] {
+  return readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === '.git' || entry.name === 'node_modules' || (!dir && entry.name === 'verify-output')) return []
+    const path = dir ? `${dir}/${entry.name}` : entry.name
+    return entry.isDirectory() ? treeFiles(root, path) : [path]
+  })
+}
+
+const fileStates = (root: string): States =>
+  new Map(
+    treeFiles(root)
+      .filter(isHookFile)
+      .map((path) => [path, fileState(root, path)]),
+  )
+
+// A file of the starting commit must still match it everywhere; any other must be as it was before the run.
+function changedHookFiles(root: string, before: ReturnType<typeof snapshot>): string[] {
+  const start = treeStates(root, before.head!)
+  const head = treeStates(root, 'HEAD')
+  const index = indexStates(root)
+  const files = fileStates(root)
+  const paths = new Set([start, head, index, files, before.index, before.files].flatMap((m) => [...m.keys()]))
+  return [...paths].filter((path) => {
+    const committed = start.get(path)
+    return (
+      head.get(path) !== committed ||
+      index.get(path) !== (committed ?? before.index.get(path)) ||
+      files.get(path) !== (committed ?? before.files.get(path))
+    )
+  })
+}
+
+const status = (root: string) => git(root, 'status', '--porcelain', '--untracked-files=all')
 
 function snapshot(root: string) {
   return {
     claude: claudeEntries(root),
     head: git(root, 'rev-parse', 'HEAD'),
     branch: git(root, 'symbolic-ref', '-q', 'HEAD'),
-    status: git(root, 'status', '--porcelain', '--untracked-files=all'),
+    status: status(root),
     refs: WATCHED_REFS.map((ref) => git(root, 'rev-parse', '--verify', '-q', ref)),
+    index: indexStates(root),
+    files: fileStates(root),
   }
 }
 
@@ -218,13 +304,6 @@ function writtenSince(root: string, since: bigint, dir = '', inside = false): st
   })
 }
 
-function differs(root: string, commit: string, path: string): boolean {
-  const committed = git(root, 'rev-parse', '--verify', '-q', `${commit}:${path}`)
-  const stat = lstatSync(join(root, path), { throwIfNoEntry: false })
-  if (!stat) return committed !== undefined
-  return !stat.isFile() || git(root, 'hash-object', '--', path) !== committed
-}
-
 // Creating or replacing the log also touches .claude/ itself, so removals there are found by name instead.
 function writes(root: string, role: Role, before: string[], since: bigint): string[] {
   const written = writtenSince(root, since)
@@ -244,9 +323,9 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   const after = snapshot(root)
   const start = before.head!
   const found = writes(root, role, before.claude, since)
-  for (const path of GUARDED_FILES) {
-    if (differs(root, start, path)) found.push(`${path} differs from the starting commit`)
-  }
+  for (const path of changedHookFiles(root, before)) found.push(`${path} differs from the starting commit`)
+  if (after.status === undefined) found.push('git status cannot be read')
+  else if (role === 'implementer' && after.status !== '') found.push('the implementer left a dirty tree')
   if (after.branch !== before.branch) found.push('the current branch changed')
   WATCHED_REFS.forEach((ref, i) => {
     if (after.refs[i] !== before.refs[i]) found.push(`${ref} changed`)
@@ -261,11 +340,24 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   return found
 }
 
-function requireSafeStart(root: string, role: Role): void {
-  const config = lstatSync(join(root, PROJECT_CONFIG), { throwIfNoEntry: false })
-  if (config && git(root, 'rev-parse', '--verify', '-q', `HEAD:${PROJECT_CONFIG}`) === undefined) {
-    throw new Stop(2, `${PROJECT_CONFIG} is not committed: Codex would load it unreviewed`)
+// Codex loads this file, so its working tree and index copies must both be the committed one.
+function requireCommittedConfig(root: string): void {
+  const stat = lstatSync(join(root, PROJECT_CONFIG), { throwIfNoEntry: false })
+  const entry = (...args: string[]) => mustGit(root, ...args, '--', PROJECT_CONFIG).split(/\s+/)
+  const [mode, , hash] = entry('ls-tree', 'HEAD')
+  const [indexMode, indexHash] = entry('ls-files', '-s')
+  const onDisk = stat ? stat.isFile() && git(root, 'hash-object', '--', PROJECT_CONFIG) === hash : !hash
+  if (!onDisk || indexMode !== mode || indexHash !== hash) {
+    throw new Stop(2, `${PROJECT_CONFIG} differs from HEAD: Codex would load it unreviewed`)
   }
+}
+
+function requireSafeStart(root: string, role: Role): void {
+  if (git(root, 'rev-parse', '--verify', '-q', 'HEAD') === undefined) {
+    throw new Stop(2, 'the repository has no commit')
+  }
+  if (status(root) === undefined) throw new Stop(2, 'git status cannot be read')
+  requireCommittedConfig(root)
   if (role !== 'implementer') return
   const branch = git(root, 'symbolic-ref', '--short', '-q', 'HEAD')
   if (!branch || PROTECTED_BRANCHES.includes(branch)) {
@@ -276,27 +368,29 @@ function requireSafeStart(root: string, role: Role): void {
   }
 }
 
-export function main(argv: string[], timeoutMs = RUN_TIMEOUT_MS): number {
-  const { role, briefPath } = readArgs(argv)
-  const root = git(process.cwd(), 'rev-parse', '--show-toplevel')
-  if (!root) throw new Stop(2, 'not inside a git repository')
-  requireDelegated(root, role)
-  const prompt = buildPrompt(role, readBrief(briefPath))
-  requireSafeStart(root, role)
-  const before = snapshot(root)
-  if (!before.head) throw new Stop(2, 'the repository has no commit')
-
-  const dir = join(root, 'verify-output/delegate')
-  mkdirSync(dir, { recursive: true })
-  const stem = join(dir, `${role}-${new Date().toISOString().replace(/[:.]/g, '-')}`)
+// Everything after Codex starts: it must end in 0 or 4, never in an unhandled error.
+function runAndCheck(
+  root: string,
+  role: Role,
+  before: ReturnType<typeof snapshot>,
+  prompt: string,
+  stem: string,
+  timeouts: [run: number, list: number],
+): number {
   const log = openSync(`${stem}.log`, 'a')
   const since = timeMarker(`${stem}.marker`)
-  const ok = runCodex(root, role, prompt, `${stem}.md`, log, timeoutMs)
+  let ok = false
+  try {
+    ok = runCodex(root, role, prompt, `${stem}.md`, log, ...timeouts)
+  } catch (error) {
+    writeSync(log, `${(error as Error).message}\n`)
+  }
   closeSync(log)
 
   console.log(`${stem}.md`)
   console.log(`head: ${before.head}..${git(root, 'rev-parse', 'HEAD') ?? 'unknown'}`)
-  console.log(`tree: ${git(root, 'status', '--porcelain') === '' ? 'clean' : 'dirty'}`)
+  const left = git(root, 'status', '--porcelain')
+  console.log(`tree: ${left === undefined ? 'unknown' : left === '' ? 'clean' : 'dirty'}`)
   // A check that cannot run counts as a violation.
   let broken: string[]
   try {
@@ -308,6 +402,26 @@ export function main(argv: string[], timeoutMs = RUN_TIMEOUT_MS): number {
   if (!ok) process.stderr.write(`delegate-agent: Codex failed or wrote no report; see ${stem}.log\n`)
   if (broken.length) process.stderr.write('delegate-agent: the run broke a limit; inspect before any fallback\n')
   return ok && broken.length === 0 ? 0 : 4
+}
+
+export function main(argv: string[], timeoutMs = RUN_TIMEOUT_MS, listTimeoutMs = MCP_LIST_TIMEOUT_MS): number {
+  const { role, briefPath } = readArgs(argv)
+  const root = git(process.cwd(), 'rev-parse', '--show-toplevel')
+  if (!root) throw new Stop(2, 'not inside a git repository')
+  requireDelegated(root, role)
+  const prompt = buildPrompt(role, readBrief(briefPath))
+  requireSafeStart(root, role)
+  const before = snapshot(root)
+
+  const dir = join(root, 'verify-output/delegate')
+  mkdirSync(dir, { recursive: true })
+  const stem = join(dir, `${role}-${new Date().toISOString().replace(/[:.]/g, '-')}`)
+  try {
+    return runAndCheck(root, role, before, prompt, stem, [timeoutMs, listTimeoutMs])
+  } catch (error) {
+    process.stderr.write(`delegate-agent: ${(error as Error).message}; inspect before any fallback\n`)
+    return 4
+  }
 }
 
 if (import.meta.main) {
