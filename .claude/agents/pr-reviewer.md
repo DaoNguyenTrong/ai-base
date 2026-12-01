@@ -78,6 +78,7 @@ Regardless of findings, verdict `NEEDS_HUMAN` (no merge) when the PR touches a *
 
 - authentication, tokens, cookies, sessions, permissions, tenant/organization switching, API keys, public keys or identity flows — these need the `appsec` agent, which you cannot call; say so;
 - `.claude/` (except new entries prepended to `.claude/decisions.md`), `.github/`, `.claude/rules/`, `AGENTS.md`, git-hook or CI configuration;
+- `scripts/delegate-agent.ts` and `.claude/delegate*.json` (they set how Codex runs on a checkout);
 - database migrations, or storage and deployment settings;
 - a `.claude/decisions.md` change that edits or deletes an existing entry, or adds one with a `Supersedes:` line;
 - a base other than `dev` (a stabilization fix into `release/*`): review fully, post the findings, and if there are none say "review passed" in the `NEEDS_HUMAN` verdict — the Release manager merges;

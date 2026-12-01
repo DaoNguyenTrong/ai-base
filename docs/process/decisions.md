@@ -2,6 +2,16 @@
 
 Log of AI-BASE process decisions, newest on top. The rules currently in force live in `lifecycle.md`; this file records why they changed.
 
+### 2026-12-01 - Some roles may run on Codex CLI, opt-in
+
+User's order. Two aims: use less Claude quota, and have code written and reviewed by different models. Tier 0-1 code goes to Codex and is reviewed by Claude; tier 2 keeps its Claude writer and Opus review and gains a Codex review; `business-analyst` reviews can go to Codex. No gate gets weaker, and a team without Codex is unaffected. Rules and residual risks: `lifecycle.md` § Delegating to Codex. Applied outside a retro because no module is running (`progress.md` is empty).
+
+Cost accepted: code is sent to OpenAI, Codex's mistakes in tier 0-1 surface only at the phase review, and a commit leaves the sandbox on a model's judgment.
+
+Rejected: delegating read-only roles only (saves almost nothing); delegating everything except the merge and security gates (canvas roles cannot run on Codex, and weak documents cost quota later).
+
+Not yet proven: the saving is not yet measured, and the main session remains the largest cost.
+
 ### 2026-11-25 - Plan after the PRD in releases and sprints, with Plane optional
 
 Ported from DAONT-BASE (user's order). The old flow was a waterfall inside each module: nothing was delivered by value before the whole module was designed. Now a PRD is followed by a release plan and an architecture runway, then design, technical design and code go release by release in half-month sprints with DoR/DoD, a PO review and a retro. Rules: `lifecycle.md`. Applied outside a retro because no module is running (`progress.md` is empty).
