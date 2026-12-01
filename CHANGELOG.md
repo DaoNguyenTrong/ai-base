@@ -4,6 +4,16 @@ All notable changes to this project are documented here. This file is compiled b
 
 ## [Unreleased]
 
+## [v1.1.0] - 2026-12-01
+
+### Added
+
+- Teams can opt in to running the implementer, code reviewer and business analyst roles on Codex CLI. (#7)
+
+### Changed
+
+- The setup guide was changed to explain how to run the implementer, code reviewer and business analyst roles on Codex CLI. (#8)
+
 ## [v1.0.0] - 2026-11-25
 
 ### Added
