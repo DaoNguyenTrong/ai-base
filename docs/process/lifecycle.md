@@ -251,7 +251,7 @@ Off unless `.claude/delegate.json` exists; without it everything runs on Claude.
 
 If `scripts/risk-tier.ts` reports tier 2 for commits Codex made, the tier 2 reviews apply to them. The Codex review adds findings; it never replaces the Opus verdict. No other role is delegated.
 
-**Never delegate** a task that edits `.claude/` (other than `.claude/decisions.md`), `.codex/`, `.agents/`, `node_modules`, `.env*` or a hook file (the `HOOK_FILES` list in `scripts/risk-tier.ts`: configs and scripts a git or Bash guard hook runs or reads, including every `package.json` and `tsconfig*.json`): the run would end in exit 4.
+**Never delegate** a task that edits `.claude/` (other than `.claude/decisions.md`), `.codex/`, `.agents/`, `node_modules`, `.env*`, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts`, `scripts/test-gate.sh` or a hook file (the `HOOK_FILES` list in `scripts/risk-tier.ts`: configs and scripts a git or Bash guard hook runs or reads, including every `package.json` and `tsconfig*.json`): the run would end in exit 4.
 
 **The call.** The main session runs it itself, with no Claude subagent around it:
 
@@ -286,11 +286,11 @@ bun scripts/delegate-agent.ts <implementer|code-reviewer|business-analyst> --bri
 - `codex mcp list` is stopped after 60 seconds.
 - Violations, checked after the run:
   - a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to a `.env*` file, except under `verify-output/` (`implementer` may write `.claude/decisions.md`);
-  - a hook file created, deleted or changed in the working tree, the index or `HEAD`, compared with the starting commit, or, for a file not in that commit, with its state before the run;
+  - a hook file, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts` or `scripts/test-gate.sh` created, deleted or changed in the working tree, the index or `HEAD`, compared with the starting commit, or, for a file not in that commit, with its state before the run;
   - a changed current branch, `main` or `dev`; a starting commit no longer in `HEAD`'s history;
   - for `implementer`, a dirty tree; for a reviewer, a changed `HEAD` or `git status`;
   - an unreadable `git status`, or a check that cannot run.
-- So a reviewer run exits 4 while, for example, `lefthook.yml` or the guard has uncommitted edits.
+- So a reviewer run exits 4 while, for example, `lefthook.yml`, the guard or `scripts/test-gate.sh` has uncommitted edits.
 
 **Residual risks**
 

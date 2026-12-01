@@ -13,6 +13,7 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  type Stats,
   writeFileSync,
   writeSync,
 } from 'node:fs'
@@ -43,7 +44,9 @@ const SERENA_READ_TOOLS =
   'mcp_servers.serena.enabled_tools=' +
   '["find_symbol","get_symbols_overview","find_declaration","find_referencing_symbols","search_for_pattern"]'
 
-// What a run must leave alone, with HOOK_FILES: these run, or steer a later run, outside the sandbox.
+// These decide what a run is checked for and what the local gate runs.
+const JUDGE_SCRIPTS = /^scripts\/(delegate-agent\.ts|risk-tier\.ts|test-gate\.sh)$/i
+// What a run must leave alone, with the files above: these run, or steer a later run, outside the sandbox.
 const WATCHED_DIRS = ['.claude', '.codex', '.agents', 'node_modules']
 const WATCHED_REFS = ['refs/heads/main', 'refs/heads/dev']
 // The implementer's agent file requires entries here, so writing it is not a violation for that role.
@@ -207,7 +210,7 @@ const claudeEntries = (root: string): string[] =>
 
 type States = Map<string, string>
 
-const isHookFile = (path: string) => HOOK_FILES.some((pattern) => pattern.test(path))
+const isGuarded = (path: string) => [...HOOK_FILES, JUDGE_SCRIPTS].some((pattern) => pattern.test(path))
 
 // Reads `ls-tree -r -z` and `ls-files -s -z` alike: "<mode> [type] <hash> [stage]\t<path>".
 function listed(root: string, ...args: string[]): States {
@@ -217,7 +220,7 @@ function listed(root: string, ...args: string[]): States {
     .filter(Boolean)) {
     const tab = entry.indexOf('\t')
     const path = entry.slice(tab + 1)
-    if (!isHookFile(path)) continue
+    if (!isGuarded(path)) continue
     const fields = entry.slice(0, tab).split(' ')
     const stage = args[0] === 'ls-files' ? fields[2] : '0'
     const state = `${fields[0]} ${args[0] === 'ls-files' ? fields[1] : fields[2]}${stage === '0' ? '' : ` stage ${stage}`}`
@@ -229,11 +232,32 @@ function listed(root: string, ...args: string[]): States {
 const treeStates = (root: string, commit: string) => listed(root, 'ls-tree', '-r', '-z', '--full-tree', commit)
 const indexStates = (root: string) => listed(root, 'ls-files', '-s', '-z')
 
-function fileState(root: string, path: string): string {
-  const stat = lstatSync(join(root, path))
-  if (stat.isSymbolicLink()) return `120000 ${readlinkSync(join(root, path))}`
+// Whether the file system's executable bit and symlinks mean anything to git here.
+function trusted(root: string) {
+  const off = (key: string) => git(root, 'config', '--type=bool', key) === 'false'
+  return { fileMode: !off('core.fileMode'), symlinks: !off('core.symlinks') }
+}
+
+type Trust = ReturnType<typeof trusted>
+
+function fileMode(stat: Stats, trust: Trust, indexed = ''): string {
+  if (!trust.symlinks && indexed.startsWith('120000 ')) return '120000'
+  const executable = trust.fileMode ? stat.mode & 0o100 : indexed.startsWith('100755 ')
+  return executable ? '100755' : '100644'
+}
+
+// The mode and blob git would record, so an untouched file equals its committed entry.
+function fileState(root: string, path: string, trust: Trust, indexed?: string): string {
+  const full = join(root, path)
+  const stat = lstatSync(full)
+  if (stat.isSymbolicLink()) {
+    const input = readlinkSync(full, 'buffer')
+    const link = spawnSync('git', ['hash-object', '--stdin'], { cwd: root, input, encoding: 'utf8' })
+    if (link.status !== 0) throw new Error('git hash-object failed')
+    return `120000 ${link.stdout.trim()}`
+  }
   if (!stat.isFile()) return 'not a file'
-  return `${stat.mode & 0o100 ? '100755' : '100644'} ${mustGit(root, 'hash-object', '--', path)}`
+  return `${fileMode(stat, trust, indexed)} ${mustGit(root, 'hash-object', '--', path)}`
 }
 
 // Walks the disk, not git, so ignored files count; node_modules is covered by writtenSince.
@@ -245,19 +269,19 @@ function treeFiles(root: string, dir = ''): string[] {
   })
 }
 
-const fileStates = (root: string): States =>
+const fileStates = (root: string, trust: Trust, index: States): States =>
   new Map(
     treeFiles(root)
-      .filter(isHookFile)
-      .map((path) => [path, fileState(root, path)]),
+      .filter(isGuarded)
+      .map((path) => [path, fileState(root, path, trust, index.get(path))]),
   )
 
 // A file of the starting commit must still match it everywhere; any other must be as it was before the run.
-function changedHookFiles(root: string, before: ReturnType<typeof snapshot>): string[] {
+function changedGuardedFiles(root: string, before: ReturnType<typeof snapshot>): string[] {
   const start = treeStates(root, before.head!)
   const head = treeStates(root, 'HEAD')
   const index = indexStates(root)
-  const files = fileStates(root)
+  const files = fileStates(root, before.trust, index)
   const paths = new Set([start, head, index, files, before.index, before.files].flatMap((m) => [...m.keys()]))
   return [...paths].filter((path) => {
     const committed = start.get(path)
@@ -271,15 +295,18 @@ function changedHookFiles(root: string, before: ReturnType<typeof snapshot>): st
 
 const status = (root: string) => git(root, 'status', '--porcelain', '--untracked-files=all')
 
-function snapshot(root: string) {
+// The trust settings are read once, before the run, so Codex cannot change how its own files are judged.
+function snapshot(root: string, trust = trusted(root)) {
+  const index = indexStates(root)
   return {
+    trust,
     claude: claudeEntries(root),
     head: git(root, 'rev-parse', 'HEAD'),
     branch: git(root, 'symbolic-ref', '-q', 'HEAD'),
     status: status(root),
     refs: WATCHED_REFS.map((ref) => git(root, 'rev-parse', '--verify', '-q', ref)),
-    index: indexStates(root),
-    files: fileStates(root),
+    index,
+    files: fileStates(root, trust, index),
   }
 }
 
@@ -323,7 +350,7 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   const after = snapshot(root)
   const start = before.head!
   const found = writes(root, role, before.claude, since)
-  for (const path of changedHookFiles(root, before)) found.push(`${path} differs from the starting commit`)
+  for (const path of changedGuardedFiles(root, before)) found.push(`${path} differs from the starting commit`)
   if (after.status === undefined) found.push('git status cannot be read')
   else if (role === 'implementer' && after.status !== '') found.push('the implementer left a dirty tree')
   if (after.branch !== before.branch) found.push('the current branch changed')

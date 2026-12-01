@@ -614,6 +614,94 @@ describe('hook inputs', () => {
   })
 })
 
+describe('state as git computes it', () => {
+  function symlinked(l: Layout) {
+    commit(l, 'shared.json')
+    symlinkSync('shared.json', join(l.repo, 'package.json'))
+    l.git('add', 'package.json')
+    l.git('commit', '-q', '-m', 'link')
+  }
+
+  test('accepts an untouched tracked symlinked hook file', () => {
+    const l = layout()
+    symlinked(l)
+    const result = run(l)
+    expect(violations(result)).toEqual([])
+    expect(result.code).toBe(0)
+  })
+
+  test('exits 4 when a symlinked hook file is pointed elsewhere', () => {
+    const l = layout({ exec: `ln -sfn other.json package.json; ${WRITE_REPORT}` })
+    symlinked(l)
+    expect(violations(run(l))).toContain(differing('package.json'))
+  })
+
+  test('accepts a symlink checked out as a plain file when core.symlinks is false', () => {
+    const l = layout()
+    symlinked(l)
+    l.git('config', 'core.symlinks', 'false')
+    rmSync(join(l.repo, 'package.json'))
+    l.git('checkout', '--', 'package.json')
+    expect(violations(run(l))).toEqual([])
+  })
+
+  test.each([
+    ['100644', 0o755],
+    ['100755', 0o644],
+  ])('takes mode %s from the index when core.fileMode is false', (mode, onDisk) => {
+    const l = layout()
+    commit(l, 'package.json')
+    l.git('config', 'core.filemode', 'false')
+    if (mode === '100755') {
+      l.git('update-index', '--chmod=+x', 'package.json')
+      l.git('commit', '-q', '-m', 'mode')
+    }
+    chmodSync(join(l.repo, 'package.json'), onDisk)
+    const result = run(l)
+    expect(violations(result)).toEqual([])
+    expect(result.code).toBe(0)
+  })
+
+  test('accepts an untracked executable file when core.fileMode is false', () => {
+    const l = layout({ exec: `chmod -x lefthook-local.yml; ${WRITE_REPORT}` })
+    l.git('config', 'core.filemode', 'false')
+    leave(l, 'lefthook-local.yml')
+    chmodSync(join(l.repo, 'lefthook-local.yml'), 0o755)
+    expect(violations(run(l))).toEqual([])
+  })
+
+  test('keeps the core.fileMode of the start when the run turns it off', () => {
+    const l = layout({ exec: `git config core.filemode false; chmod +x package.json; ${WRITE_REPORT}` })
+    commit(l, 'package.json')
+    expect(violations(run(l, reviewer(l)))).toContain(differing('package.json'))
+  })
+})
+
+describe('the scripts that judge a run', () => {
+  const SCRIPTS = ['scripts/delegate-agent.ts', 'scripts/risk-tier.ts', 'scripts/test-gate.sh']
+
+  test.each(SCRIPTS)('exits 4 when %s is changed in the working tree', (path) => {
+    const l = layout({ exec: `echo x >> ${path}; ${WRITE_REPORT}` })
+    commit(l, path)
+    const result = run(l, reviewer(l))
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain(differing(path))
+  })
+
+  test.each(SCRIPTS)('exits 4 when a change to %s is committed', (path) => {
+    const l = layout({ exec: `echo x >> ${path}; git commit -qam work; ${WRITE_REPORT}` })
+    commit(l, path)
+    expect(violations(run(l))).toContain(differing(path))
+  })
+
+  test.each(SCRIPTS)('exits 4 when %s is changed in the index only', (path) => {
+    const entry = `"100644,$(echo x | git hash-object -w --stdin),${path}"`
+    const l = layout({ exec: `git update-index --cacheinfo ${entry}; ${WRITE_REPORT}` })
+    commit(l, path)
+    expect(violations(run(l))).toContain(differing(path))
+  })
+})
+
 describe('fails closed', () => {
   test('exits 4 when the implementer leaves a dirty tree', () => {
     const result = run(layout({ exec: `echo x > left-over; ${WRITE_REPORT}` }))
