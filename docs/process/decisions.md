@@ -2,6 +2,22 @@
 
 Log of AI-BASE process decisions, newest on top. The rules currently in force live in `lifecycle.md`; this file records why they changed.
 
+### 2026-12-01 - Reconcile main into dev by a guarded push
+
+Supersedes: 2026-11-16 "Reconcile `main` into `dev` through a PR". User decision (2026-12-01): "Only merge commits may be pushed; the CHANGELOG still goes through a PR, but it may be merged without me." Why: the user did not want to merge two PRs per release, and the reconcile PR often had an empty diff.
+
+Now: the Bash guard lets a push to `dev` through only as `git push <remote> dev` (or `HEAD:dev` and equivalents) with no force flag and no other refspec, when every commit it adds (`S --not <remote>/dev <remote>/main`) is a two-parent merge, its second parent is an ancestor of `<remote>/main`, its first parent is `<remote>/dev` or another added commit, and its tree equals `git merge-tree --write-tree` of the parents, except `CHANGELOG.md`. Any git error denies. GitHub already allows it: the `dev: require PR and checks` ruleset has an admin bypass, and `dev: keep history` forbids only non-fast-forward and deletion. `release-kit.json`: `devWrites: "push"`, no `devMergeCommand`.
+
+What stays: the CHANGELOG reaches `dev` through a PR. The guard refuses the quick release's push, so `release-kit` falls back to a `chore/release-vX.Y.Z-changelog` PR it merges itself once the required checks pass (never `--admin` or `--auto`, branch deleted with `git push origin --delete`).
+
+Rejected: opening `dev` to all pushes (an agent could skip review and CI).
+
+Hardening (fix round 1): the push must be the only command of its Bash call (no `&&`, `;`, pipe, subshell, `bash -c`, `eval`, `env` or `cd` wrapper); `-C` and `GIT_DIR`, `GIT_WORK_TREE`, `GIT_NAMESPACE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_REPLACE_REF_BASE` deny it; only `dev`/`refs/heads/dev` (and `HEAD` as source) are accepted; every check runs with `--no-replace-objects`; the remote's `main` and `dev` (`git ls-remote`, 5 s) must equal the local tracking refs; a `pushurl`, a `pushInsteadOf` rule or a non-default fetch refspec denies it.
+
+Fix round 2: a `-c` or `--config-env` option, or a second `remote.<r>.url`, denies the push; a dev that only fast-forwards to `<remote>/main` (nothing of its own) is allowed.
+
+Residual: a merge can still carry arbitrary `CHANGELOG.md` content, which the guard does not read; anyone with the admin bypass can push to `dev` outside the guard; git aliases are not resolved (pre-existing). The guard is not a defence against deliberate obfuscation (`.claude/decisions.md` gaps). `.claude/agents/pr-reviewer.md` still mentions a `chore/reconcile-main-*` PR (harmless, outside this task's files).
+
 ### 2026-12-01 - Some roles may run on Codex CLI, opt-in
 
 User's order. Two aims: use less Claude quota, and have code written and reviewed by different models. Tier 0-1 code goes to Codex and is reviewed by Claude; tier 2 keeps its Claude writer and Opus review and gains a Codex review; `business-analyst` reviews can go to Codex. No gate gets weaker, and a team without Codex is unaffected. Rules and residual risks: `lifecycle.md` § Delegating to Codex. Applied outside a retro because no module is running (`progress.md` is empty).

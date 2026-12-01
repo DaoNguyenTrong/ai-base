@@ -528,7 +528,7 @@ Năm điều làm agent đáng tin:
   - kiểm tra theo thứ tự: hạng → rule → PRD → tech design → feature-map → thiết kế → decisions → changelog → test → CI;
   - có danh sách *không bao giờ tự merge*;
   - merge bằng `--merge`; cấm `--admin`, `--auto`, `--squash`, `--rebase`, `--delete-branch`;
-  - PR `fix/*` vào `release/vX.Y.Z` được review đầy đủ nhưng trả `NEEDS_HUMAN`; PR `chore/reconcile-main-*` cũng là của người dùng merge.
+  - PR `fix/*` vào `release/vX.Y.Z` được review đầy đủ nhưng trả `NEEDS_HUMAN`; việc merge `main` vào `dev` sau release không còn là PR mà là push có guard (§13.3).
 - **`ui-designer`**: giữ các quy tắc chung, thay phần ngôn ngữ thiết kế:
   - tránh "vẻ AI tạo ra" (10 quy tắc kiểm được);
   - ít dialog;
@@ -693,8 +693,7 @@ Mẫu ở phụ lục B.3. Các khoá chính:
 
 - `devBranch`, `mainBranch`;
 - `gate` (lệnh gate);
-- `devWrites` (`push` hoặc `pr`);
-- `devMergeCommand: "/git-accept"`;
+- `devWrites: "push"` (bỏ `devMergeCommand`): guard chỉ cho đẩy lên `dev` đúng một dạng, merge `main` vào `dev` sau release (mọi commit là merge hai cha, cha thứ hai nằm trong `origin/main`, tree bằng merge sạch, riêng `CHANGELOG.md` được sửa tay). Push CHANGELOG của quick release bị từ chối nên release-kit dùng PR `chore/release-vX.Y.Z-changelog` và tự merge sau khi check bắt buộc xanh (không `--admin`, không `--auto`);
 - `pushAfterRebase: "force-with-lease"`;
 - `prExtraSections` (các mục bắt buộc trong PR: *Requirements*, *Lệch nhỏ so với thiết kế*, *Verification*, *Risk tier*);
 - `versionFiles` 📱 (tệp chứa số phiên bản cần tăng theo tag);
@@ -1092,7 +1091,7 @@ Việc cỡ S: "Sửa lỗi Z (cỡ S)". Phiên chính giao cho `implementer` v�
 | `pr-reviewer` nạp `code-review` chạy nền, lỗi mất dữ liệu lộ ra sau khi đã merge | Ghi rõ skill không được nạp; chỉ merge khi mọi kiểm tra đã xong trong lượt chạy |
 | `gh pr merge --delete-branch` xoá cả nhánh local và đổi checkout dùng chung | Cấm trong guard; dọn nhánh theo §6.8 |
 | PR tài liệu gộp với tooling bị kẹt chờ phần chậm nhất | Mỗi PR một mục đích (§6.8) |
-| PR reconcile `main → dev` có diff rỗng mà vẫn tốn một lượt merge | `devWrites: "push"`: merge `main` vào `dev` trực tiếp |
+| PR reconcile `main → dev` có diff rỗng mà vẫn tốn một lượt merge | Không mở PR: sau release chạy hai lệnh Bash riêng: `git checkout dev && git pull --ff-only && git merge origin/main`, rồi `git push origin dev` đứng một mình; guard chỉ cho đúng dạng merge này |
 | Công cụ symbol bỏ sót nơi gọi trong một loại tệp | Kiểm chứng trên stack mới (§9.3) |
 | Worktree thiếu cấu hình gitignore và client sinh tự động | `.claude/reference/worktrees.md`; không tạo worktree cho skill run |
 | Build song song hỏng vì `obj/` dùng chung | Subagent build tuần tự; ghi trong `commands.md` |
@@ -1214,7 +1213,6 @@ commit-msg:
   "gate": { "phase1": "scripts/test-gate.sh", "mandatory": "scripts/test-gate.sh" },
   "changelogPath": "CHANGELOG.md",
   "devWrites": "push",
-  "devMergeCommand": "/git-accept",
   "pushAfterRebase": "force-with-lease",
   "prExtraSections": ["Requirements", "Lệch nhỏ so với thiết kế", "Verification", "Risk tier"],
   "ciTriggerNote": "<workflow nào chạy khi có tag, required check nào>",
