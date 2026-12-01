@@ -1,8 +1,20 @@
-// Runs one agent role on Codex CLI. Exit: 0 report written, 2 refused, 3 role not delegated, 4 Codex failed.
-// Usage: bun scripts/delegate-agent.ts <role> --brief <file>
+// Runs one agent role on Codex CLI. Usage: bun scripts/delegate-agent.ts <role> --brief <file>
+// Exit: 0 report written, 2 refused, 3 role not delegated, 4 Codex failed, timed out or broke a limit.
+// After exit 4, inspect the checkout and the violation lines before any fallback.
 
 import { spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeSync } from 'node:fs'
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { join } from 'node:path'
 
 const ROLES = ['implementer', 'code-reviewer', 'business-analyst'] as const
@@ -13,6 +25,25 @@ const KEPT_SERVERS = ['codegraph', 'serena']
 // A name goes into a `-c` key, so it must not be able to address any other setting.
 const SERVER_NAME = /^[A-Za-z0-9_-]+$/
 const PROTECTED_BRANCHES = ['main', 'dev']
+export const RUN_TIMEOUT_MS = 30 * 60 * 1000
+const PROJECT_CONFIG = '.codex/config.toml'
+
+// A member's own Codex config must not open the sandbox, run a notify program or pass its environment on.
+const PINNED = [
+  'sandbox_workspace_write.network_access=false',
+  'sandbox_workspace_write.writable_roots=[]',
+  'notify=[]',
+  'shell_environment_policy.inherit="core"',
+]
+// serena runs outside the sandbox, so only its read tools stay on.
+const SERENA_READ_TOOLS =
+  'mcp_servers.serena.enabled_tools=' +
+  '["find_symbol","get_symbols_overview","find_declaration","find_referencing_symbols","search_for_pattern"]'
+
+// What a run must leave alone: these run, or steer a later run, outside the sandbox.
+const WATCHED_DIRS = ['.claude', '.codex', '.agents', 'node_modules']
+const GUARDED_FILES = ['scripts/claude-bash-guard.ts', '.codex/hooks.json', 'lefthook.yml', '.claude/settings.json']
+const WATCHED_REFS = ['refs/heads/main', 'refs/heads/dev']
 
 const isRole = (value: unknown): value is Role => ROLES.includes(value as Role)
 
@@ -22,27 +53,35 @@ export function parseConfig(text: string): Role[] {
   return roles
 }
 
-export function disabledServers(mcpListJson: string): string[] {
+function serverNames(mcpListJson: string): string[] {
   const servers: unknown = JSON.parse(mcpListJson)
   if (!Array.isArray(servers)) throw new Error('the MCP server list is not an array')
-  return servers
-    .map((server) => {
-      const name: unknown = server?.name
-      if (typeof name !== 'string' || !SERVER_NAME.test(name)) {
-        throw new Error(`unusable MCP server name: ${JSON.stringify(name)}`)
-      }
-      return name
-    })
-    .filter((name) => !KEPT_SERVERS.includes(name))
+  return servers.map((server) => {
+    const name: unknown = server?.name
+    if (typeof name !== 'string' || !SERVER_NAME.test(name)) {
+      throw new Error(`unusable MCP server name: ${JSON.stringify(name)}`)
+    }
+    return name
+  })
 }
 
+const unkept = (names: string[]) => names.filter((name) => !KEPT_SERVERS.includes(name))
+
+export const disabledServers = (mcpListJson: string): string[] => unkept(serverNames(mcpListJson))
+
 // --ignore-rules: a member's own execpolicy rules can run commands outside the sandbox.
-export function codexArgs(role: Role, reportPath: string, disabled: string[]): string[] {
+export function codexArgs(role: Role, reportPath: string, disabled: string[], serena = false): string[] {
+  const settings = [
+    ...PINNED,
+    ...(role === 'implementer' ? [] : ['approval_policy="never"']),
+    ...disabled.map((name) => `mcp_servers.${name}.enabled=false`),
+    ...(serena ? [SERENA_READ_TOOLS] : []),
+  ]
   return [
     'exec',
     ...(role === 'implementer' ? ['--approve-for-me'] : ['-s', 'read-only']),
     '--ignore-rules',
-    ...disabled.flatMap((name) => ['-c', `mcp_servers.${name}.enabled=false`]),
+    ...settings.flatMap((setting) => ['-c', setting]),
     '-C',
     '.',
     '-o',
@@ -120,18 +159,21 @@ function readBrief(path: string): string {
 }
 
 // Fails closed: without the server list Codex is not started, since nothing could be disabled.
-function runCodex(root: string, role: Role, prompt: string, report: string, log: number): boolean {
-  const list = spawnSync('codex', ['mcp', 'list', '--json'], { cwd: root, encoding: 'utf8' })
-  let disabled: string[]
+// Nothing codex mcp list prints is logged: it holds the servers' environment values.
+function runCodex(root: string, role: Role, prompt: string, report: string, log: number, timeout: number): boolean {
+  const limits = { cwd: root, timeout, killSignal: 'SIGKILL' } as const
+  const list = spawnSync('codex', ['mcp', 'list', '--json'], { ...limits, encoding: 'utf8' })
+  let names: string[]
   try {
-    if (list.status !== 0) throw new Error(list.error?.message ?? list.stderr)
-    disabled = disabledServers(list.stdout)
+    if (list.status !== 0) throw new Error(list.error?.message ?? `exit status ${list.status}`)
+    names = serverNames(list.stdout)
   } catch (error) {
-    writeSync(log, `codex mcp list --json failed: ${(error as Error).message}\n`)
+    const why = error instanceof SyntaxError ? 'the output is not JSON' : (error as Error).message
+    writeSync(log, `codex mcp list --json failed: ${why}\n`)
     return false
   }
-  const run = spawnSync('codex', codexArgs(role, report, disabled), {
-    cwd: root,
+  const run = spawnSync('codex', codexArgs(role, report, unkept(names), names.includes('serena')), {
+    ...limits,
     input: prompt,
     stdio: ['pipe', log, log],
   })
@@ -139,34 +181,111 @@ function runCodex(root: string, role: Role, prompt: string, report: string, log:
   return run.status === 0 && existsSync(report) && readFileSync(report, 'utf8').trim() !== ''
 }
 
-function main(argv: string[]): number {
+function snapshot(root: string) {
+  return {
+    head: git(root, 'rev-parse', 'HEAD'),
+    branch: git(root, 'symbolic-ref', '-q', 'HEAD'),
+    status: git(root, 'status', '--porcelain', '--untracked-files=all'),
+    refs: WATCHED_REFS.map((ref) => git(root, 'rev-parse', '--verify', '-q', ref)),
+  }
+}
+
+// The file system's own clock, kept in memory: the marker itself is where Codex could rewrite it.
+function timeMarker(path: string): bigint {
+  writeFileSync(path, '')
+  const { mtimeNs } = lstatSync(path, { bigint: true })
+  rmSync(path)
+  return mtimeNs
+}
+
+// ctime counts too, since a writer can set mtime back; a directory's own times reveal a deletion in it.
+function writtenSince(root: string, since: bigint, dir = '', inside = false): string[] {
+  return readdirSync(join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+    if (entry.name === '.git' || (!dir && entry.name === 'verify-output')) return []
+    const path = dir ? `${dir}/${entry.name}` : entry.name
+    const name = entry.name.toLowerCase()
+    const watched = inside || WATCHED_DIRS.includes(name) || name.startsWith('.env')
+    const stat = watched ? lstatSync(join(root, path), { bigint: true, throwIfNoEntry: false }) : undefined
+    const written = stat && (stat.mtimeNs >= since || stat.ctimeNs >= since) ? [path] : []
+    return entry.isDirectory() ? [...written, ...writtenSince(root, since, path, watched)] : written
+  })
+}
+
+function differs(root: string, commit: string, path: string): boolean {
+  const committed = git(root, 'rev-parse', '--verify', '-q', `${commit}:${path}`)
+  const stat = lstatSync(join(root, path), { throwIfNoEntry: false })
+  if (!stat) return committed !== undefined
+  return !stat.isFile() || git(root, 'hash-object', '--', path) !== committed
+}
+
+function violations(root: string, role: Role, before: ReturnType<typeof snapshot>, since: bigint): string[] {
+  const after = snapshot(root)
+  const start = before.head!
+  const found = writtenSince(root, since).map((path) => `${path} was written`)
+  for (const path of GUARDED_FILES) {
+    if (differs(root, start, path)) found.push(`${path} differs from the starting commit`)
+  }
+  if (after.branch !== before.branch) found.push('the current branch changed')
+  WATCHED_REFS.forEach((ref, i) => {
+    if (after.refs[i] !== before.refs[i]) found.push(`${ref} changed`)
+  })
+  if (git(root, 'merge-base', '--is-ancestor', start, 'HEAD') === undefined) {
+    found.push('the starting commit is not an ancestor of HEAD')
+  }
+  if (role !== 'implementer') {
+    if (after.head !== start) found.push('a reviewer changed HEAD')
+    if (after.status !== before.status) found.push('a reviewer changed git status')
+  }
+  return found
+}
+
+function requireSafeStart(root: string, role: Role): void {
+  const config = lstatSync(join(root, PROJECT_CONFIG), { throwIfNoEntry: false })
+  if (config && git(root, 'rev-parse', '--verify', '-q', `HEAD:${PROJECT_CONFIG}`) === undefined) {
+    throw new Stop(2, `${PROJECT_CONFIG} is not committed: Codex would load it unreviewed`)
+  }
+  if (role !== 'implementer') return
+  const branch = git(root, 'symbolic-ref', '--short', '-q', 'HEAD')
+  if (!branch || PROTECTED_BRANCHES.includes(branch)) {
+    throw new Stop(2, `the implementer needs a work branch, not ${branch ?? 'a detached HEAD'}`)
+  }
+  if (git(root, 'status', '--porcelain', '--untracked-files=normal') !== '') {
+    throw new Stop(2, 'the implementer needs a clean tree')
+  }
+}
+
+export function main(argv: string[], timeoutMs = RUN_TIMEOUT_MS): number {
   const { role, briefPath } = readArgs(argv)
   const root = git(process.cwd(), 'rev-parse', '--show-toplevel')
   if (!root) throw new Stop(2, 'not inside a git repository')
   requireDelegated(root, role)
   const prompt = buildPrompt(role, readBrief(briefPath))
-
-  if (role === 'implementer') {
-    const branch = git(root, 'symbolic-ref', '--short', '-q', 'HEAD')
-    if (!branch || PROTECTED_BRANCHES.includes(branch)) {
-      throw new Stop(2, `the implementer needs a work branch, not ${branch ?? 'a detached HEAD'}`)
-    }
-  }
-  const before = git(root, 'rev-parse', 'HEAD')
-  if (!before) throw new Stop(2, 'the repository has no commit')
+  requireSafeStart(root, role)
+  const before = snapshot(root)
+  if (!before.head) throw new Stop(2, 'the repository has no commit')
 
   const dir = join(root, 'verify-output/delegate')
   mkdirSync(dir, { recursive: true })
   const stem = join(dir, `${role}-${new Date().toISOString().replace(/[:.]/g, '-')}`)
   const log = openSync(`${stem}.log`, 'a')
-  const ok = runCodex(root, role, prompt, `${stem}.md`, log)
+  const since = timeMarker(`${stem}.marker`)
+  const ok = runCodex(root, role, prompt, `${stem}.md`, log, timeoutMs)
   closeSync(log)
 
   console.log(`${stem}.md`)
-  console.log(`head: ${before}..${git(root, 'rev-parse', 'HEAD') ?? 'unknown'}`)
+  console.log(`head: ${before.head}..${git(root, 'rev-parse', 'HEAD') ?? 'unknown'}`)
   console.log(`tree: ${git(root, 'status', '--porcelain') === '' ? 'clean' : 'dirty'}`)
+  // A check that cannot run counts as a violation.
+  let broken: string[]
+  try {
+    broken = violations(root, role, before, since)
+  } catch (error) {
+    broken = [`the checks could not run: ${(error as Error).message}`]
+  }
+  for (const what of broken) console.log(`violation: ${what}`)
   if (!ok) process.stderr.write(`delegate-agent: Codex failed or wrote no report; see ${stem}.log\n`)
-  return ok ? 0 : 4
+  if (broken.length) process.stderr.write('delegate-agent: the run broke a limit; inspect before any fallback\n')
+  return ok && broken.length === 0 ? 0 : 4
 }
 
 if (import.meta.main) {

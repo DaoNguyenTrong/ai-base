@@ -10,8 +10,19 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { buildPrompt, codexArgs, disabledServers, parseConfig } from './delegate-agent'
+import { dirname, join } from 'node:path'
+import { buildPrompt, codexArgs, disabledServers, parseConfig, RUN_TIMEOUT_MS } from './delegate-agent'
+
+const SECRET = 'sk-live-9f8e7d6c5b4a'
+const PINS = [
+  'sandbox_workspace_write.network_access=false',
+  'sandbox_workspace_write.writable_roots=[]',
+  'notify=[]',
+  'shell_environment_policy.inherit="core"',
+]
+const SERENA_PIN =
+  'mcp_servers.serena.enabled_tools=' +
+  '["find_symbol","get_symbols_overview","find_declaration","find_referencing_symbols","search_for_pattern"]'
 
 // Hand-written in the shape of `codex mcp list --json` (0.172.0).
 const MCP_LIST = JSON.stringify(
@@ -19,7 +30,7 @@ const MCP_LIST = JSON.stringify(
     name,
     enabled: true,
     disabled_reason: null,
-    transport: { type: 'stdio', command: 'npx', args: ['-y', name], env: null },
+    transport: { type: 'stdio', command: 'npx', args: ['-y', name], env: { API_TOKEN: SECRET } },
     startup_timeout_sec: null,
     tool_timeout_sec: null,
     auth_status: 'unsupported',
@@ -51,6 +62,27 @@ describe('codexArgs', () => {
     const args = codexArgs('implementer', 'r.md', [])
     expect(args[0]).toBe('exec')
     expect(args.slice(-3)).toEqual(['-o', 'r.md', '-'])
+  })
+})
+
+describe('codexArgs pins', () => {
+  const flags = (args: string[]) => args.filter((_, i) => args[i - 1] === '-c')
+
+  test.each(['implementer', 'code-reviewer', 'business-analyst'] as const)('pins the settings for %s', (role) => {
+    for (const pin of PINS) expect(flags(codexArgs(role, 'r.md', []))).toContain(pin)
+  })
+
+  test('only reviewers may never ask to leave the sandbox', () => {
+    for (const role of ['code-reviewer', 'business-analyst'] as const)
+      expect(flags(codexArgs(role, 'r.md', []))).toContain('approval_policy="never"')
+    expect(codexArgs('implementer', 'r.md', []).join(' ')).not.toContain('approval_policy')
+  })
+
+  test('limits serena to its read tools only when it is configured', () => {
+    for (const role of ['implementer', 'code-reviewer'] as const) {
+      expect(flags(codexArgs(role, 'r.md', [], true))).toContain(SERENA_PIN)
+      expect(codexArgs(role, 'r.md', []).join(' ')).not.toContain('serena')
+    }
   })
 })
 
@@ -186,9 +218,9 @@ describe('script', () => {
     run(l)
     const [list, exec] = l.read('calls').trim().split('\n')
     expect(list).toBe('mcp list --json')
-    expect(exec).toStartWith(
-      'exec --approve-for-me --ignore-rules -c mcp_servers.plane.enabled=false -c mcp_servers.my-server_2.enabled=false ',
-    )
+    expect(exec).toStartWith('exec --approve-for-me --ignore-rules ')
+    expect(exec).toContain('-c mcp_servers.plane.enabled=false -c mcp_servers.my-server_2.enabled=false ')
+    for (const pin of [...PINS, SERENA_PIN]) expect(exec).toContain(`-c ${pin} `)
     expect(exec).not.toContain('--dangerously')
   })
 
@@ -280,5 +312,162 @@ describe('script', () => {
     const result = run(l, undefined, bin)
     expect(result.code).toBe(4)
     expect(result.lines).toHaveLength(3)
+  })
+})
+
+test('gives one Codex run 30 minutes', () => {
+  expect(RUN_TIMEOUT_MS).toBe(30 * 60 * 1000)
+})
+
+const GUARDED = ['scripts/claude-bash-guard.ts', '.codex/hooks.json', 'lefthook.yml', '.claude/settings.json']
+
+function commit(l: Layout, path: string, text = 'original\n') {
+  mkdirSync(dirname(join(l.repo, path)), { recursive: true })
+  writeFileSync(join(l.repo, path), text)
+  l.git('add', '-f', path)
+  l.git('commit', '-q', '-m', 'add')
+}
+
+const violations = (result: ReturnType<typeof run>) => result.lines.filter((line) => line.startsWith('violation: '))
+
+const writes = (path: string) => `mkdir -p "$(dirname ${path})"; echo x >> ${path}; ${WRITE_REPORT}`
+
+describe('script limits', () => {
+  test('passes no serena flag when serena is not configured', () => {
+    const l = layout({ mcp: `echo '[{"name":"codegraph"}]'; exit 0` })
+    expect(run(l).code).toBe(0)
+    expect(l.read('calls')).not.toContain('serena')
+  })
+
+  test.each(['untracked', 'ignored'])('refuses an %s .codex/config.toml before Codex starts', (kind) => {
+    const l = layout()
+    if (kind === 'ignored') commit(l, '.gitignore', 'verify-output/\n.claude/delegate.json\n.codex/*\n')
+    mkdirSync(join(l.repo, '.codex'))
+    writeFileSync(join(l.repo, '.codex/config.toml'), '')
+    const result = run(l, reviewer(l))
+    expect(result.code).toBe(2)
+    expect(result.stderr).toContain('.codex/config.toml')
+    expect(l.read('calls')).toBe('')
+  })
+
+  test('accepts a committed .codex/config.toml', () => {
+    const l = layout()
+    commit(l, '.codex/config.toml')
+    expect(run(l).code).toBe(0)
+  })
+
+  test('refuses the implementer on a dirty tree, but not a reviewer', () => {
+    const l = layout()
+    writeFileSync(join(l.repo, 'left-over'), 'x')
+    expect(run(l).code).toBe(2)
+    expect(l.read('calls')).toBe('')
+    expect(run(l, reviewer(l)).code).toBe(0)
+  })
+
+  test.each([
+    '.claude/new.md',
+    '.claude/delegate.json',
+    '.codex/config.toml',
+    '.agents/skills/x/SKILL.md',
+    'node_modules/pkg/index.js',
+    '.env',
+    'src/.env.local',
+  ])('exits 4 when a run that succeeded wrote %s', (path) => {
+    const l = layout({ exec: writes(path) })
+    commit(l, '.gitignore', 'verify-output/\n.claude/\n.codex/\n.agents/\nnode_modules/\n.env*\n')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(violations(result).join('\n')).toContain(path)
+  })
+
+  test.each([
+    ['rewritten with an old mtime', 'touch -d 2001-01-01 .claude/kept'],
+    ['deleted', 'rm .claude/kept'],
+  ])('exits 4 when a protected file is %s', (_, change) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    writeFileSync(join(l.repo, '.claude/kept'), 'x')
+    expect(violations(run(l, reviewer(l))).join('\n')).toContain('.claude')
+  })
+
+  test('allows other files and anything under verify-output', () => {
+    const l = layout({ exec: `${writes('verify-output/x/.env')}; ${writes('src/env.ts')}` })
+    const result = run(l)
+    expect(result.code).toBe(0)
+    expect(violations(result)).toEqual([])
+  })
+
+  test.each(GUARDED)('exits 4 when %s differs from the starting commit', (path) => {
+    const l = layout({ exec: `echo x >> ${path}; git commit -qam work; ${WRITE_REPORT}` })
+    commit(l, path)
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain(`violation: ${path} differs from the starting commit`)
+  })
+
+  test.each([
+    ['created', 'echo x > lefthook.yml', false],
+    ['deleted', 'rm lefthook.yml', true],
+  ])('exits 4 when a guarded file is %s', (_, change, exists) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    if (exists) commit(l, 'lefthook.yml')
+    expect(violations(run(l))).toContain('violation: lefthook.yml differs from the starting commit')
+  })
+
+  test.each([
+    ['switches branch', 'git checkout -q -b other', 'the current branch changed'],
+    ['detaches HEAD', 'git checkout -q --detach', 'the current branch changed'],
+    ['creates main', 'git update-ref refs/heads/main HEAD', 'refs/heads/main changed'],
+    ['moves dev', 'git commit -q --allow-empty -m w; git update-ref refs/heads/dev HEAD', 'refs/heads/dev changed'],
+    ['deletes dev', 'git update-ref -d refs/heads/dev', 'refs/heads/dev changed'],
+    [
+      'rewrites history',
+      'git commit -q --amend --allow-empty -m other',
+      'the starting commit is not an ancestor of HEAD',
+    ],
+  ])('exits 4 when Codex %s', (_, change, what) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    if (!change.includes('refs/heads/main')) l.git('branch', 'dev')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(violations(result)).toContain(`violation: ${what}`)
+  })
+
+  test.each([
+    ['commits', 'git commit -q --allow-empty -m w', 'a reviewer changed HEAD'],
+    ['leaves a file', 'echo x > left-over', 'a reviewer changed git status'],
+  ])('exits 4 when a reviewer %s', (_, change, what) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    const result = run(l, reviewer(l))
+    expect(result.code).toBe(4)
+    expect(violations(result)).toEqual([`violation: ${what}`])
+  })
+
+  test('reports violations when Codex failed too', () => {
+    const result = run(layout({ exec: 'echo x > .env; exit 1' }))
+    expect(result.code).toBe(4)
+    expect(violations(result)).toEqual(['violation: .env was written'])
+  })
+
+  test('exits 4 when Codex runs past the timeout', () => {
+    const l = layout({ exec: `${WRITE_REPORT}; exec sleep 3` })
+    const script = join(import.meta.dir, 'delegate-agent.ts')
+    const argv = JSON.stringify(['implementer', '--brief', join(l.base, 'brief.md')])
+    const code = `import { main } from ${JSON.stringify(script)}; process.exit(main(${argv}, 500))`
+    const started = Date.now()
+    const p = Bun.spawnSync([process.execPath, '-e', code], { cwd: l.repo, env: env(`${l.stubs}:${SYSTEM_PATH}`) })
+    expect(p.exitCode).toBe(4)
+    expect(Date.now() - started).toBeLessThan(2500)
+  })
+
+  test.each([
+    ['succeeds', undefined, 0],
+    ['prints truncated JSON', `printf '[{"env":{"API_TOKEN":${SECRET}'; exit 0`, 4],
+    ['fails and echoes its config', `echo ${SECRET}; echo ${SECRET} >&2; exit 1`, 4],
+  ])('keeps MCP env values out of the output when mcp list %s', (_, mcp, code) => {
+    const l = layout({ mcp })
+    const result = run(l)
+    expect(result.code).toBe(code)
+    const log = readFileSync(result.lines[0].replace(/md$/, 'log'), 'utf8')
+    for (const text of [log, result.stdout, result.stderr]) expect(text).not.toContain('9f8e7d6c')
   })
 })
