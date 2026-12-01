@@ -78,6 +78,13 @@ describe('codexArgs pins', () => {
     expect(codexArgs('implementer', 'r.md', []).join(' ')).not.toContain('approval_policy')
   })
 
+  test('pins the sandbox mode for the implementer only', () => {
+    const pin = 'sandbox_mode="workspace-write"'
+    expect(flags(codexArgs('implementer', 'r.md', []))).toContain(pin)
+    for (const role of ['code-reviewer', 'business-analyst'] as const)
+      expect(codexArgs(role, 'r.md', []).join(' ')).not.toContain('sandbox_mode')
+  })
+
   test('limits serena to its read tools only when it is configured', () => {
     for (const role of ['implementer', 'code-reviewer'] as const) {
       expect(flags(codexArgs(role, 'r.md', [], true))).toContain(SERENA_PIN)

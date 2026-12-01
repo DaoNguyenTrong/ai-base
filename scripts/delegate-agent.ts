@@ -75,7 +75,8 @@ export const disabledServers = (mcpListJson: string): string[] => unkept(serverN
 export function codexArgs(role: Role, reportPath: string, disabled: string[], serena = false): string[] {
   const settings = [
     ...PINNED,
-    ...(role === 'implementer' ? [] : ['approval_policy="never"']),
+    // --approve-for-me alone may leave a member's sandbox_mode in force; reviewers are fixed by -s.
+    role === 'implementer' ? 'sandbox_mode="workspace-write"' : 'approval_policy="never"',
     ...disabled.map((name) => `mcp_servers.${name}.enabled=false`),
     ...(serena ? [SERENA_READ_TOOLS] : []),
   ]
