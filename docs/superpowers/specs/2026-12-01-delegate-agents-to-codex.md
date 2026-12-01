@@ -39,19 +39,21 @@ If `scripts/risk-tier.ts` reports tier 2 for commits Codex made, the tier 2 revi
 One script, `scripts/delegate-agent.ts <role> --brief <file>`, called by the main session directly (no Claude subagent around it). It:
 
 - tells Codex to read `.claude/agents/<role>.md` and follow it, with the names mapped by `AGENTS.md` § Codex;
-- uses `-s read-only` with `approval_policy="never"` for reviewers, and `--approve-for-me` with `sandbox_mode="workspace-write"` (automatic review of requests to leave it) for `implementer`, never a `--dangerously-*` flag;
+- uses `-s read-only` with `approval_policy="never"` for reviewers, and `-s workspace-write` with `approval_policy="never"` for `implementer`, `--disable hooks` for every role, never a `--dangerously-*` or `--approve-for-me` flag;
 - pins over the member's Codex config: no sandbox network access, no extra writable roots, no `notify` program, only core environment variables for shell commands;
 - always passes `--ignore-rules`, because a member's own execpolicy rules can run commands outside the sandbox;
 - disables every MCP server except `codegraph` and `serena` (`-c mcp_servers.<name>.enabled=false`; Codex fails to start when the flag names a server that does not exist, so it is passed only for servers found by `codex mcp list --json`), so Plane and a member's personal servers are unavailable; `serena` keeps only its read tools, and an unreadable server list stops the run;
 - writes the final report to a file with `-o`, the only thing the main session reads;
 - refuses before Codex starts (exit 2) a `.codex/config.toml` differing from `HEAD` in the working tree or index, an unreadable `git status`, and for `implementer` a dirty tree, `main`, `dev` or a detached HEAD;
 - stops a run after 30 minutes, and `codex mcp list` after 60 seconds;
-- checks the checkout after the run, whether or not Codex succeeded, and prints a `violation:` line for each broken limit: a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to `.env*` (`implementer` may write `.claude/decisions.md`), a hook file (`HOOK_FILES` in `scripts/risk-tier.ts`), `scripts/delegate-agent.ts`, `scripts/risk-tier.ts` or `scripts/test-gate.sh` created, deleted or changed in the working tree, index or `HEAD`, a changed branch, `main` or `dev`, rewritten history, an `implementer` leaving a dirty tree, a reviewer changing `HEAD` or `git status`, or an unreadable `git status` (`.env*` writes under `verify-output/` are not checked);
+- before printing anything else, moves a hook file or judge script the run created or changed in the working tree to `verify-output/delegate/<stem>.quarantine/` (tracked ones are restored with git), prints `quarantined: <path>` and exits 4;
+- prints `changed: <path>` for each path an `implementer` changed;
+- checks the checkout after the run, whether or not Codex succeeded, and prints a `violation:` line for each broken limit: a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to `.env*` (`implementer` may write `.claude/decisions.md`), a hook file (`HOOK_FILES` in `scripts/risk-tier.ts`), `scripts/delegate-agent.ts`, `scripts/risk-tier.ts` or `scripts/test-gate.sh` created, deleted or changed in the working tree, index or `HEAD`, a changed branch, `main` or `dev`, rewritten history, any role changing `HEAD` or the index, a reviewer changing `git status`, or an unreadable `git status` (`.env*` writes under `verify-output/` are not checked);
 - exits 3 when the role is not delegated, and 4 when Codex is missing, fails, is out of quota, writes no readable report or breaks a limit, and on any other error once Codex has started. On 3 the main session uses the Claude agent and says so; on 4 it inspects the checkout and the violations first.
 
-Codex only commits locally, by requesting to run `git commit` outside the sandbox; the prompt tells it to, or it does not ask. Push and PR stay with the main session.
+Codex never commits or stages (user decision 2026-12-01, Option A). `implementer` leaves its changes in the working tree and ends with a "Files changed:" list and a proposed commit message; the main session reads the diff and commits by explicit path through the normal hooks. Push and PR stay with the main session.
 
-What this does and does not protect (spike, 2026-12-01): `.git` and the network stay closed inside the sandbox and the bash guard still refuses forbidden `git` commands. Approval of a request to leave the sandbox is a model's judgment, not a rule, and was only tested with a commit. Any config or script a hook runs is code run outside the sandbox: an approved commit runs it, including what the same run edited, before the checks after the run. Those checks only detect; the full list of residual risks is in `docs/process/lifecycle.md` § Delegating to Codex.
+What this does and does not protect (spike, 2026-12-01): Codex hooks run outside the sandbox, so a planted `bunfig.toml` or an edited guard ran with `.git` writable and the network open. With hooks disabled, `-s workspace-write` and `approval_policy="never"`, nothing ran outside and `git commit` failed. The Bash guard therefore does not run inside Codex; the sandbox contains it. Residual risks: the changes are code the main session commits and runs, so it reads the diff first; quarantine covers known hook inputs only; Codex inherits environment variables; plugin and connector tools are unchecked; code goes to OpenAI. Full list: `docs/process/lifecycle.md` § Delegating to Codex.
 
 ### Opt-in
 
@@ -68,8 +70,8 @@ Delegation is on only when `.claude/delegate.json` exists (which roles go to Cod
 
 In a separate clone, let Codex do one small task through the intended flags. All must hold:
 
-1. it can commit in `workspace-write`;
-2. `scripts/claude-bash-guard.ts` blocks a forbidden command inside `codex exec`;
+1. it can edit files in `workspace-write` and cannot write `.git`;
+2. with hooks disabled, nothing runs outside the sandbox;
 3. Plane tools are unavailable;
 4. it can run the tests without network access.
 

@@ -1,10 +1,11 @@
 // Runs one agent role on Codex CLI. Usage: bun scripts/delegate-agent.ts <role> --brief <file>
 // Exit: 0 report written, 2 refused, 3 role not delegated, 4 Codex failed, timed out or broke a limit.
-// After exit 4, inspect the checkout and the violation lines before any fallback.
+// After exit 4, inspect the checkout and the violation and quarantined lines before any fallback.
 
 import { spawnSync } from 'node:child_process'
 import {
   closeSync,
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -12,12 +13,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   rmSync,
   type Stats,
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { HOOK_FILES } from './risk-tier'
 
 const ROLES = ['implementer', 'code-reviewer', 'business-analyst'] as const
@@ -38,6 +40,8 @@ const PINNED = [
   'sandbox_workspace_write.writable_roots=[]',
   'notify=[]',
   'shell_environment_policy.inherit="core"',
+  // Nothing may leave the sandbox, so no run can ask to.
+  'approval_policy="never"',
 ]
 // serena runs outside the sandbox, so only its read tools stay on.
 const SERENA_READ_TOOLS =
@@ -77,17 +81,19 @@ const unkept = (names: string[]) => names.filter((name) => !KEPT_SERVERS.include
 export const disabledServers = (mcpListJson: string): string[] => unkept(serverNames(mcpListJson))
 
 // --ignore-rules: a member's own execpolicy rules can run commands outside the sandbox.
+// --disable hooks: Codex hooks run outside the sandbox, so a planted one would escape it.
 export function codexArgs(role: Role, reportPath: string, disabled: string[], serena = false): string[] {
   const settings = [
     ...PINNED,
-    // --approve-for-me alone may leave a member's sandbox_mode in force; reviewers are fixed by -s.
-    role === 'implementer' ? 'sandbox_mode="workspace-write"' : 'approval_policy="never"',
     ...disabled.map((name) => `mcp_servers.${name}.enabled=false`),
     ...(serena ? [SERENA_READ_TOOLS] : []),
   ]
   return [
     'exec',
-    ...(role === 'implementer' ? ['--approve-for-me'] : ['-s', 'read-only']),
+    '--disable',
+    'hooks',
+    '-s',
+    role === 'implementer' ? 'workspace-write' : 'read-only',
     '--ignore-rules',
     ...settings.flatMap((setting) => ['-c', setting]),
     '-C',
@@ -102,10 +108,9 @@ export function buildPrompt(role: Role, brief: string): string {
   const access =
     role === 'implementer'
       ? [
-          'You may commit locally on the current branch; do not switch branches. The sandbox keeps .git read-only,',
-          "so request escalated permissions for 'git add' and 'git commit' through the normal approval flow.",
-          'Request escalation for nothing else. If a request is declined, stop and report it.',
-          'Never use --no-verify.',
+          'Do not commit or stage anything and do not switch branches: the sandbox keeps .git read-only.',
+          'Leave your changes in the working tree; the main session reviews and commits them.',
+          'End your report with a "Files changed:" list and a proposed conventional commit message.',
         ]
       : ['You are read-only: do not create, edit, delete or commit anything.']
   return [
@@ -132,10 +137,12 @@ class Stop extends Error {
   }
 }
 
-function git(cwd: string, ...args: string[]): string | undefined {
+function gitRaw(cwd: string, ...args: string[]): string | undefined {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 256 << 20 })
-  return r.status === 0 ? r.stdout.trim() : undefined
+  return r.status === 0 ? r.stdout : undefined
 }
+
+const git = (cwd: string, ...args: string[]) => gitRaw(cwd, ...args)?.trim()
 
 function mustGit(cwd: string, ...args: string[]): string {
   const out = git(cwd, ...args)
@@ -276,21 +283,55 @@ const fileStates = (root: string, trust: Trust, index: States): States =>
       .map((path) => [path, fileState(root, path, trust, index.get(path))]),
   )
 
+type Change = { path: string; tree: boolean; tracked: boolean }
+
 // A file of the starting commit must still match it everywhere; any other must be as it was before the run.
-function changedGuardedFiles(root: string, before: ReturnType<typeof snapshot>): string[] {
+function guardedChanges(root: string, before: ReturnType<typeof snapshot>): Change[] {
   const start = treeStates(root, before.head!)
   const head = treeStates(root, 'HEAD')
   const index = indexStates(root)
   const files = fileStates(root, before.trust, index)
   const paths = new Set([start, head, index, files, before.index, before.files].flatMap((m) => [...m.keys()]))
-  return [...paths].filter((path) => {
+  return [...paths].flatMap((path) => {
     const committed = start.get(path)
-    return (
-      head.get(path) !== committed ||
-      index.get(path) !== (committed ?? before.index.get(path)) ||
-      files.get(path) !== (committed ?? before.files.get(path))
-    )
+    const tree = files.get(path) !== (committed ?? before.files.get(path))
+    const other = head.get(path) !== committed || index.get(path) !== (committed ?? before.index.get(path))
+    return tree || other ? [{ path, tree, tracked: committed !== undefined }] : []
   })
+}
+
+const changedGuardedFiles = (root: string, before: ReturnType<typeof snapshot>) =>
+  guardedChanges(root, before).map((change) => change.path)
+
+// Runs before control returns, so a planted preload or config never reaches the main session's own hooks.
+function quarantine(root: string, stem: string, before: ReturnType<typeof snapshot>): string[] {
+  const moved: string[] = []
+  for (const { path, tree, tracked } of guardedChanges(root, before)) {
+    if (!tree) continue
+    const from = join(root, path)
+    if (lstatSync(from, { throwIfNoEntry: false })) {
+      const to = join(`${stem}.quarantine`, path)
+      mkdirSync(dirname(to), { recursive: true })
+      try {
+        renameSync(from, to)
+      } catch {
+        cpSync(from, to, { recursive: true, verbatimSymlinks: true })
+        rmSync(from, { recursive: true, force: true })
+      }
+    }
+    if (tracked) mustGit(root, 'restore', '--source', before.head!, '--worktree', '--', path)
+    moved.push(path)
+  }
+  return moved
+}
+
+// Every path the working tree now differs in, ignored files left out.
+function changedPaths(root: string): string[] {
+  const out = gitRaw(root, 'status', '--porcelain', '--untracked-files=all', '-z') ?? ''
+  return out
+    .split('\0')
+    .filter(Boolean)
+    .map((entry) => entry.slice(3))
 }
 
 const status = (root: string) => git(root, 'status', '--porcelain', '--untracked-files=all')
@@ -302,6 +343,7 @@ function snapshot(root: string, trust = trusted(root)) {
     trust,
     claude: claudeEntries(root),
     head: git(root, 'rev-parse', 'HEAD'),
+    indexListing: gitRaw(root, 'ls-files', '-s', '-z'),
     branch: git(root, 'symbolic-ref', '-q', 'HEAD'),
     status: status(root),
     refs: WATCHED_REFS.map((ref) => git(root, 'rev-parse', '--verify', '-q', ref)),
@@ -352,7 +394,10 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   const found = writes(root, role, before.claude, since)
   for (const path of changedGuardedFiles(root, before)) found.push(`${path} differs from the starting commit`)
   if (after.status === undefined) found.push('git status cannot be read')
-  else if (role === 'implementer' && after.status !== '') found.push('the implementer left a dirty tree')
+
+  if (after.indexListing !== before.indexListing) {
+    found.push(role === 'implementer' ? 'the implementer changed the index' : 'a reviewer changed the index')
+  }
   if (after.branch !== before.branch) found.push('the current branch changed')
   WATCHED_REFS.forEach((ref, i) => {
     if (after.refs[i] !== before.refs[i]) found.push(`${ref} changed`)
@@ -360,10 +405,9 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   if (git(root, 'merge-base', '--is-ancestor', start, 'HEAD') === undefined) {
     found.push('the starting commit is not an ancestor of HEAD')
   }
-  if (role !== 'implementer') {
-    if (after.head !== start) found.push('a reviewer changed HEAD')
-    if (after.status !== before.status) found.push('a reviewer changed git status')
-  }
+  if (after.head !== start)
+    found.push(role === 'implementer' ? 'the implementer changed HEAD' : 'a reviewer changed HEAD')
+  if (role !== 'implementer' && after.status !== before.status) found.push('a reviewer changed git status')
   return found
 }
 
@@ -414,21 +458,31 @@ function runAndCheck(
   }
   closeSync(log)
 
+  let quarantined: string[] = []
+  const broken: string[] = []
+  try {
+    quarantined = quarantine(root, stem, before)
+  } catch (error) {
+    broken.push(`could not quarantine hook inputs: ${(error as Error).message}`)
+  }
   console.log(`${stem}.md`)
   console.log(`head: ${before.head}..${git(root, 'rev-parse', 'HEAD') ?? 'unknown'}`)
   const left = git(root, 'status', '--porcelain')
   console.log(`tree: ${left === undefined ? 'unknown' : left === '' ? 'clean' : 'dirty'}`)
+  for (const path of quarantined) console.log(`quarantined: ${path}`)
   // A check that cannot run counts as a violation.
-  let broken: string[]
   try {
-    broken = violations(root, role, before, since)
+    broken.push(...violations(root, role, before, since))
   } catch (error) {
-    broken = [`the checks could not run: ${(error as Error).message}`]
+    broken.push(`the checks could not run: ${(error as Error).message}`)
   }
+  if (role === 'implementer') for (const path of changedPaths(root)) console.log(`changed: ${path}`)
   for (const what of broken) console.log(`violation: ${what}`)
   if (!ok) process.stderr.write(`delegate-agent: Codex failed or wrote no report; see ${stem}.log\n`)
-  if (broken.length) process.stderr.write('delegate-agent: the run broke a limit; inspect before any fallback\n')
-  return ok && broken.length === 0 ? 0 : 4
+  if (broken.length || quarantined.length) {
+    process.stderr.write('delegate-agent: the run broke a limit; inspect before any fallback\n')
+  }
+  return ok && broken.length === 0 && quarantined.length === 0 ? 0 : 4
 }
 
 export function main(argv: string[], timeoutMs = RUN_TIMEOUT_MS, listTimeoutMs = MCP_LIST_TIMEOUT_MS): number {

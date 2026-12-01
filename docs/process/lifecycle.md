@@ -239,7 +239,7 @@ Off unless `.claude/delegate.json` exists; without it everything runs on Claude.
 
 1. Copy `.claude/delegate.example.json` to `.claude/delegate.json` (gitignored) and keep only the roles to delegate.
 2. Log in to Codex with your own account.
-3. Run `codex` in the checkout and trust the hook with `/hooks`. Until then the Bash guard is off in Codex; the script does not check this.
+3. Nothing else to set up in Codex: the script runs it with hooks disabled (see below).
 
 **Who does what**
 
@@ -249,7 +249,7 @@ Off unless `.claude/delegate.json` exists; without it everything runs on Claude.
 | Tier 2 task | Claude `implementer` | Claude Opus as above, **plus** Codex `code-reviewer` |
 | PRD, persona or release-plan review, feature request | Codex `business-analyst` | The main session reads the report |
 
-If `scripts/risk-tier.ts` reports tier 2 for commits Codex made, the tier 2 reviews apply to them. The Codex review adds findings; it never replaces the Opus verdict. No other role is delegated.
+If `scripts/risk-tier.ts` reports tier 2 for the changes Codex made, the tier 2 reviews apply to them. The Codex review adds findings; it never replaces the Opus verdict. No other role is delegated.
 
 **Never delegate** a task that edits `.claude/` (other than `.claude/decisions.md`), `.codex/`, `.agents/`, `node_modules`, `.env*`, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts`, `scripts/test-gate.sh` or a hook file (the `HOOK_FILES` list in `scripts/risk-tier.ts`: configs and scripts a git or Bash guard hook runs or reads, including every `package.json` and `tsconfig*.json`): the run would end in exit 4.
 
@@ -261,10 +261,10 @@ bun scripts/delegate-agent.ts <implementer|code-reviewer|business-analyst> --bri
 
 - The brief is the one the Claude agent would get.
 - Run it with the Bash tool's `run_in_background` and wait for it to finish. A killed script runs no checks.
-- `implementer` needs a clean tree and a branch other than `main` or `dev`. It only commits locally, through a request to leave the sandbox that is approved automatically; its sandbox has no network access. Push and PR stay with the main session.
+- `implementer` needs a clean tree and a branch other than `main` or `dev`. Codex never commits: it leaves its changes in the working tree and ends its report with a "Files changed:" list and a proposed conventional commit message. Its sandbox has no `.git` writes, no network and no escalation. The main session reads the diff, then commits the changed paths by explicit path through the normal hooks; that commit is the main session's own. Push and PR stay with the main session.
 - Reviewers are read-only.
 - A run is stopped after 30 minutes. Do not write to the watched paths below while it runs: the write is counted against the run.
-- stdout gives the report path (under `verify-output/delegate/`), `head: <before>..<after>`, `tree: clean|dirty` and any `violation:` lines. After exit 0 the main session reads only the report, not the log.
+- stdout gives the report path (under `verify-output/delegate/`), `head: <before>..<after>`, `tree: clean|dirty`, any `quarantined:` and `violation:` lines and, for `implementer`, one `changed: <path>` line per changed path. After exit 0 the main session reads the report and the diff of the changed paths, not the log.
 
 | Exit | Meaning | Then |
 |---|---|---|
@@ -273,30 +273,32 @@ bun scripts/delegate-agent.ts <implementer|code-reviewer|business-analyst> --bri
 | 3 | Role not delegated | Use the Claude agent and say so |
 | 4 | Codex missing, failed, out of quota, timed out, wrote no report, or broke a limit | **Inspect first**, then use the Claude agent and say so |
 
-**After exit 4**, before any fallback, read the `violation:` lines, `head:`, `tree:` and the log (the report path with `.log`): an `implementer` may have left commits or edits. A violation is never ignored, even when the report looks good: find out what was written, and undo it or take it to the human who owns the area.
+**After exit 4**, before any fallback, read the `quarantined:` and `violation:` lines, `head:`, `tree:` and the log (the report path with `.log`): an `implementer` may have left edits. A violation is never ignored, even when the report looks good: find out what was written, and undo it or take it to the human who owns the area.
 
-**After a violation**, look at the changed files with the Read tool first, and run no further command that goes through a hook (any Bash call, any commit) until you have. A planted `bunfig.toml` is loaded by `bun` when it runs the Bash guard hook.
+**Quarantine.** Before it prints anything else, the script moves every `bunfig.toml` (at any depth) and every other hook file or judge script that the run created or changed in the working tree to `verify-output/delegate/<stem>.quarantine/<same path>`, restores tracked ones from the starting commit with git, prints `quarantined: <path>` and exits 4. So a planted preload never reaches the Bash guard hook of the main session.
+
+**After a violation**, look at the changed files with the Read tool first, and run no further command that goes through a hook until you have.
 
 **What a run is held to**
 
-- `--ignore-rules`, never a `--dangerously-*` flag; `-s read-only` with no approvals for reviewers, `workspace-write` for `implementer`.
+- `--ignore-rules`, `--disable hooks` and `approval_policy="never"` for every role, never a `--dangerously-*` or `--approve-for-me` flag; `-s read-only` for reviewers, `-s workspace-write` for `implementer`. Codex hooks run outside the sandbox, so they are off; the sandbox, not the Bash guard, contains Codex: no `.git` writes, no network, no escalation. The Bash guard does not run inside Codex.
 - Pinned over the member's Codex config: no sandbox network access, no extra writable roots, no `notify` program, only core environment variables for shell commands.
 - Every MCP server `codex mcp list` reports is off except `codegraph` and `serena`, and `serena` keeps only read tools. If the list cannot be read, Codex is not started.
 - A `.codex/config.toml` whose working tree or index copy differs from `HEAD` (untracked and ignored included) refuses the run.
 - `codex mcp list` is stopped after 60 seconds.
 - Violations, checked after the run:
   - a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to a `.env*` file, except under `verify-output/` (`implementer` may write `.claude/decisions.md`);
-  - a hook file, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts` or `scripts/test-gate.sh` created, deleted or changed in the working tree, the index or `HEAD`, compared with the starting commit, or, for a file not in that commit, with its state before the run;
+  - a hook file, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts` or `scripts/test-gate.sh` created, deleted or changed in the working tree (quarantined, above), the index or `HEAD`, compared with the starting commit, or, for a file not in that commit, with its state before the run;
   - a changed current branch, `main` or `dev`; a starting commit no longer in `HEAD`'s history;
-  - for `implementer`, a dirty tree; for a reviewer, a changed `HEAD` or `git status`;
+  - a changed `HEAD` or index for any role (Codex must not commit or stage); for a reviewer, also a changed `git status`. A dirty tree is expected from `implementer`;
   - an unreadable `git status`, or a check that cannot run.
 - So a reviewer run exits 4 while, for example, `lefthook.yml`, the guard or `scripts/test-gate.sh` has uncommitted edits.
 
 **Residual risks**
 
-- Approval of a request to leave the sandbox is a model's judgment, not a rule, and was only tested with a commit.
-- Any config or script a hook runs is code run outside the sandbox. An approved commit runs it, including what the same run edited, **before** the checks after the run.
-- The violation checks only detect, after the run; they prevent and undo nothing.
+- The changes are code the main session will commit and run (tests, hooks): read the diff before committing.
+- Quarantine covers the known hook inputs only; the other violation checks only detect, after the run.
+- Spike (2026-12-01): Codex hooks run outside the sandbox, so a planted `bunfig.toml` or an edited guard ran with `.git` writable and the network open. With hooks disabled, `-s workspace-write` and `approval_policy="never"`, nothing ran outside and `git commit` failed.
 - Not detected: `.env*` writes under `verify-output/`, changes inside `.git/` other than the index, `HEAD` and the watched branches, hook files under `verify-output/`, deletion of a `.env*` file outside the watched directories, writes through a symlink that leaves the tree, writes by a process that outlives Codex. Nothing checks that `.claude/decisions.md` was only appended to.
 - Codex inherits the caller's environment variables, including any tokens.
 - Tools from Codex plugins or connectors were not checked.

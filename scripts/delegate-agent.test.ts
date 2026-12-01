@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
@@ -45,21 +46,27 @@ const MCP_LIST = JSON.stringify(
 )
 
 describe('codexArgs', () => {
-  test('reviewers are read-only, implementer asks for approval, nothing bypasses', () => {
+  test('reviewers are read-only, the implementer writes the workspace only, nothing bypasses', () => {
     for (const role of ['code-reviewer', 'business-analyst'] as const) {
-      const args = codexArgs(role, 'r.md', []).join(' ')
-      expect(args).toContain('-s read-only')
-      expect(args).toContain('--ignore-rules')
-      expect(args).not.toContain('--approve-for-me')
-      expect(args).not.toContain('--dangerously')
+      expect(codexArgs(role, 'r.md', []).join(' ')).toContain('-s read-only')
     }
     const args = codexArgs('implementer', 'r.md', ['plane']).join(' ')
-    expect(args).toContain('--approve-for-me')
-    expect(args).toContain('--ignore-rules')
+    expect(args).toContain('-s workspace-write')
     expect(args).toContain('-c mcp_servers.plane.enabled=false')
-    expect(args).not.toContain('--dangerously')
-    expect(args.split(' ')).not.toContain('-s')
   })
+
+  test.each(['implementer', 'code-reviewer', 'business-analyst'] as const)(
+    '%s runs without hooks or escalation',
+    (role) => {
+      const args = codexArgs(role, 'r.md', [], true).join(' ')
+      expect(args).toStartWith('exec --disable hooks -s ')
+      expect(args).toContain('--ignore-rules')
+      expect(args).toContain('-c approval_policy="never"')
+      expect(args).not.toContain('--approve-for-me')
+      expect(args).not.toContain('--dangerously')
+      expect(args).not.toContain('sandbox_mode')
+    },
+  )
 
   test('nothing to disable, no disable flag', () => {
     expect(codexArgs('implementer', 'r.md', []).join(' ')).not.toContain('mcp_servers')
@@ -79,19 +86,6 @@ describe('codexArgs pins', () => {
     for (const pin of PINS) expect(flags(codexArgs(role, 'r.md', []))).toContain(pin)
   })
 
-  test('only reviewers may never ask to leave the sandbox', () => {
-    for (const role of ['code-reviewer', 'business-analyst'] as const)
-      expect(flags(codexArgs(role, 'r.md', []))).toContain('approval_policy="never"')
-    expect(codexArgs('implementer', 'r.md', []).join(' ')).not.toContain('approval_policy')
-  })
-
-  test('pins the sandbox mode for the implementer only', () => {
-    const pin = 'sandbox_mode="workspace-write"'
-    expect(flags(codexArgs('implementer', 'r.md', []))).toContain(pin)
-    for (const role of ['code-reviewer', 'business-analyst'] as const)
-      expect(codexArgs(role, 'r.md', []).join(' ')).not.toContain('sandbox_mode')
-  })
-
   test('limits serena to its read tools only when it is configured', () => {
     for (const role of ['implementer', 'code-reviewer'] as const) {
       expect(flags(codexArgs(role, 'r.md', [], true))).toContain(SERENA_PIN)
@@ -104,13 +98,14 @@ describe('buildPrompt', () => {
   test('points at the agent file and forbids outward actions', () => {
     const p = buildPrompt('code-reviewer', 'BRIEF-TEXT')
     for (const s of ['.claude/agents/code-reviewer.md', 'BRIEF-TEXT', 'push', 'merge', 'Plane']) expect(p).toContain(s)
-    expect(p).not.toContain('escalated permissions')
+    expect(p).not.toContain('escalated')
   })
 
-  test('tells the implementer to escalate for git add and git commit only, and to stop if declined', () => {
+  test('tells the implementer to leave its changes uncommitted and end with files and a message', () => {
     const p = buildPrompt('implementer', 'BRIEF-TEXT')
-    for (const s of ['escalated permissions', "'git add'", "'git commit'", 'nothing else', 'declined, stop'])
+    for (const s of ['Do not commit or stage', 'working tree', 'Files changed:', 'conventional commit message'])
       expect(p).toContain(s)
+    for (const s of ['escalat', 'approval', "git commit'"]) expect(p).not.toContain(s)
   })
 })
 
@@ -232,16 +227,17 @@ describe('script', () => {
     run(l)
     const [list, exec] = l.read('calls').trim().split('\n')
     expect(list).toBe('mcp list --json')
-    expect(exec).toStartWith('exec --approve-for-me --ignore-rules ')
+    expect(exec).toStartWith('exec --disable hooks -s workspace-write --ignore-rules ')
     expect(exec).toContain('-c mcp_servers.plane.enabled=false -c mcp_servers.my-server_2.enabled=false ')
     for (const pin of [...PINS, SERENA_PIN]) expect(exec).toContain(`-c ${pin} `)
     expect(exec).not.toContain('--dangerously')
+    expect(exec).not.toContain('--approve-for-me')
   })
 
   test('runs a reviewer read-only, also on dev', () => {
     const l = layout({ branch: 'dev' })
     expect(run(l, reviewer(l)).code).toBe(0)
-    expect(l.read('calls')).toContain('exec -s read-only --ignore-rules ')
+    expect(l.read('calls')).toContain('exec --disable hooks -s read-only --ignore-rules ')
   })
 
   test.each([null, '{"roles":["code-reviewer"]}', '{"roles":[]}'])('exits 3 with config %s', (config) => {
@@ -344,6 +340,8 @@ function commit(l: Layout, path: string, text = 'original\n') {
 
 const violations = (result: ReturnType<typeof run>) => result.lines.filter((line) => line.startsWith('violation: '))
 
+const quarantined = (path: string) => `quarantined: ${path}`
+
 const writes = (path: string) => `mkdir -p "$(dirname ${path})"; echo x >> ${path}; ${WRITE_REPORT}`
 
 describe('script limits', () => {
@@ -412,8 +410,7 @@ describe('script limits', () => {
       [undefined, 0],
       [reviewer, 4],
     ] as const) {
-      const commits = 'git add -f .claude/decisions.md; git commit -qm log'
-      const l = layout({ exec: `${change}; ${commits}; ${WRITE_REPORT}` })
+      const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
       if (exists) commit(l, '.claude/decisions.md')
       const result = run(l, args?.(l))
       expect(result.code).toBe(code)
@@ -444,14 +441,15 @@ describe('script limits', () => {
     expect(violations(result).join('\n')).toContain(path)
   })
 
-  test('allows other files and anything under verify-output', () => {
-    const commits = 'git add src; git commit -qm work'
+  test('allows other files and anything under verify-output, and lists the changed paths', () => {
     const l = layout({
-      exec: `${writes('verify-output/x/.env')}; mkdir src; echo x > src/env.ts; ${commits}; ${WRITE_REPORT}`,
+      exec: `${writes('verify-output/x/.env')}; mkdir src; echo x > src/env.ts; ${WRITE_REPORT}`,
     })
     const result = run(l)
     expect(result.code).toBe(0)
     expect(violations(result)).toEqual([])
+    expect(result.lines).toContain('changed: src/env.ts')
+    expect(result.lines.filter((line) => line.startsWith('quarantined: '))).toEqual([])
   })
 
   test.each(GUARDED)('exits 4 when %s differs from the starting commit', (path) => {
@@ -465,10 +463,13 @@ describe('script limits', () => {
   test.each([
     ['created', 'echo x > lefthook.yml', false],
     ['deleted', 'rm lefthook.yml', true],
-  ])('exits 4 when a guarded file is %s', (_, change, exists) => {
+  ])('exits 4 and quarantines a guarded file that is %s', (_, change, exists) => {
     const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
     if (exists) commit(l, 'lefthook.yml')
-    expect(violations(run(l))).toContain('violation: lefthook.yml differs from the starting commit')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(result.lines).toContain(quarantined('lefthook.yml'))
+    expect(existsSync(join(l.repo, 'lefthook.yml'))).toBe(exists)
   })
 
   test.each([
@@ -503,7 +504,7 @@ describe('script limits', () => {
   test('reports violations when Codex failed too', () => {
     const result = run(layout({ exec: 'echo x > .env; exit 1' }))
     expect(result.code).toBe(4)
-    expect(violations(result)).toEqual(['violation: .env was written', 'violation: the implementer left a dirty tree'])
+    expect(violations(result)).toEqual(['violation: .env was written'])
   })
 
   test('exits 4 when Codex runs past the timeout', () => {
@@ -565,17 +566,45 @@ function leave(l: Layout, path: string, text = 'mine\n') {
 }
 
 describe('hook inputs', () => {
-  test.each(HOOK_INPUTS)('exits 4 when an ignored %s is created', (path) => {
+  test.each(HOOK_INPUTS)('exits 4 and quarantines an ignored %s that is created', (path) => {
     const l = layout({ exec: writes(path) })
     writeFileSync(join(l.repo, '.git/info/exclude'), `${path}\n`)
     const result = run(l)
     expect(result.code).toBe(4)
-    expect(violations(result)).toContain(differing(path))
+    expect(result.lines).toContain(quarantined(path))
+    expect(existsSync(join(l.repo, path))).toBe(false)
+    const [report] = result.lines
+    expect(readFileSync(join(report.replace(/\.md$/, '.quarantine'), path), 'utf8')).toContain('x')
+  })
+
+  test('quarantines a tracked hook input at any depth and restores its committed content', () => {
+    const l = layout({ exec: `echo evil >> sub/dir/bunfig.toml; ${WRITE_REPORT}` })
+    commit(l, 'sub/dir/bunfig.toml')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(result.lines).toContain(quarantined('sub/dir/bunfig.toml'))
+    expect(readFileSync(join(l.repo, 'sub/dir/bunfig.toml'), 'utf8')).toBe('original\n')
+    const moved = join(result.lines[0].replace(/\.md$/, '.quarantine'), 'sub/dir/bunfig.toml')
+    expect(readFileSync(moved, 'utf8')).toBe('original\nevil\n')
+    expect(result.lines.findIndex((line) => line.startsWith('quarantined:'))).toBeGreaterThan(0)
   })
 
   test.each([
     ['changed in the working tree', 'echo x >> package.json'],
     ['deleted', 'rm package.json'],
+    ['made executable', 'chmod +x package.json'],
+  ])('quarantines a tracked hook input that is %s and restores it', (_, change) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    commit(l, 'package.json')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(result.lines).toContain(quarantined('package.json'))
+    expect(readFileSync(join(l.repo, 'package.json'), 'utf8')).toBe('original\n')
+    expect(statSync(join(l.repo, 'package.json')).mode & 0o111).toBe(0)
+    expect(l.git('status', '--porcelain', '--', 'package.json')).toBe('')
+  })
+
+  test.each([
     [
       'changed in the index only',
       'git update-index --cacheinfo "100644,$(echo x | git hash-object -w --stdin),package.json"',
@@ -584,7 +613,6 @@ describe('hook inputs', () => {
       'changed in HEAD only',
       'echo x >> package.json; git commit -qam w; echo original > package.json; git add package.json',
     ],
-    ['made executable', 'chmod +x package.json'],
   ])('exits 4 when a tracked hook input is %s', (_, change) => {
     const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
     commit(l, 'package.json')
@@ -603,7 +631,10 @@ describe('hook inputs', () => {
     leave(l, 'lefthook-local.yml')
     const result = run(l, reviewer(l))
     expect(result.code).toBe(code)
-    if (code === 4) expect(violations(result)).toContain(differing('lefthook-local.yml'))
+    if (code === 4) {
+      const flagged = [...violations(result), ...result.lines.filter((line) => line.startsWith('quarantined: '))]
+      expect(flagged.join('\n')).toContain('lefthook-local.yml')
+    }
   })
 
   test('covers every repo file the hook scripts import', () => {
@@ -633,7 +664,7 @@ describe('state as git computes it', () => {
   test('exits 4 when a symlinked hook file is pointed elsewhere', () => {
     const l = layout({ exec: `ln -sfn other.json package.json; ${WRITE_REPORT}` })
     symlinked(l)
-    expect(violations(run(l))).toContain(differing('package.json'))
+    expect(run(l).lines).toContain(quarantined('package.json'))
   })
 
   test('accepts a symlink checked out as a plain file when core.symlinks is false', () => {
@@ -673,19 +704,20 @@ describe('state as git computes it', () => {
   test('keeps the core.fileMode of the start when the run turns it off', () => {
     const l = layout({ exec: `git config core.filemode false; chmod +x package.json; ${WRITE_REPORT}` })
     commit(l, 'package.json')
-    expect(violations(run(l, reviewer(l)))).toContain(differing('package.json'))
+    expect(run(l, reviewer(l)).lines).toContain(quarantined('package.json'))
   })
 })
 
 describe('the scripts that judge a run', () => {
   const SCRIPTS = ['scripts/delegate-agent.ts', 'scripts/risk-tier.ts', 'scripts/test-gate.sh']
 
-  test.each(SCRIPTS)('exits 4 when %s is changed in the working tree', (path) => {
+  test.each(SCRIPTS)('exits 4 and restores %s when it is changed in the working tree', (path) => {
     const l = layout({ exec: `echo x >> ${path}; ${WRITE_REPORT}` })
     commit(l, path)
     const result = run(l, reviewer(l))
     expect(result.code).toBe(4)
-    expect(violations(result)).toContain(differing(path))
+    expect(result.lines).toContain(quarantined(path))
+    expect(readFileSync(join(l.repo, path), 'utf8')).toBe('original\n')
   })
 
   test.each(SCRIPTS)('exits 4 when a change to %s is committed', (path) => {
@@ -703,10 +735,30 @@ describe('the scripts that judge a run', () => {
 })
 
 describe('fails closed', () => {
-  test('exits 4 when the implementer leaves a dirty tree', () => {
-    const result = run(layout({ exec: `echo x > left-over; ${WRITE_REPORT}` }))
+  test('exits 0 when the implementer leaves a dirty tree, and lists its changed paths', () => {
+    const l = layout({ exec: `mkdir -p a; echo x > a/left-over; echo x > top; ${WRITE_REPORT}` })
+    const result = run(l)
+    expect(result.code).toBe(0)
+    expect(result.lines.slice(1)).toEqual([
+      `head: ${l.git('rev-parse', 'HEAD')}..${l.git('rev-parse', 'HEAD')}`,
+      'tree: dirty',
+      'changed: a/left-over',
+      'changed: top',
+    ])
+  })
+
+  test.each([
+    ['commits', 'git commit -q --allow-empty -m w', 'the implementer changed HEAD'],
+    ['stages', 'echo x > staged; git add staged', 'the implementer changed the index'],
+  ])('exits 4 when the implementer %s', (_, change, what) => {
+    const result = run(layout({ exec: `${change}; ${WRITE_REPORT}` }))
     expect(result.code).toBe(4)
-    expect(violations(result)).toEqual(['violation: the implementer left a dirty tree'])
+    expect(violations(result)).toContain(`violation: ${what}`)
+  })
+
+  test('exits 4 when a reviewer stages a file', () => {
+    const l = layout({ exec: `echo x > staged; git add staged; ${WRITE_REPORT}` })
+    expect(violations(run(l, reviewer(l)))).toContain('violation: a reviewer changed the index')
   })
 
   test.each([

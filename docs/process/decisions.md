@@ -6,7 +6,9 @@ Log of AI-BASE process decisions, newest on top. The rules currently in force li
 
 User's order. Two aims: use less Claude quota, and have code written and reviewed by different models. Tier 0-1 code goes to Codex and is reviewed by Claude; tier 2 keeps its Claude writer and Opus review and gains a Codex review; `business-analyst` reviews can go to Codex. No gate gets weaker, and a team without Codex is unaffected. Rules and residual risks: `lifecycle.md` § Delegating to Codex. Applied outside a retro because no module is running (`progress.md` is empty).
 
-Cost accepted: code is sent to OpenAI, Codex's mistakes in tier 0-1 surface only at the phase review, and a commit leaves the sandbox on a model's judgment.
+Cost accepted: code is sent to OpenAI and Codex's mistakes in tier 0-1 surface only at the phase review. User decision (2026-12-01, after a spike): Codex never commits. Its hooks run outside the sandbox, so a planted `bunfig.toml` or edited guard ran with `.git` writable and the network open; with hooks disabled, `-s workspace-write` and `approval_policy="never"` nothing ran outside and `git commit` failed. The main session reviews the diff and commits.
+
+Residual: the changes are code the main session will commit and run, quarantine covers known hook inputs only, Codex inherits environment variables, plugin and connector tools are unchecked.
 
 Rejected: delegating read-only roles only (saves almost nothing); delegating everything except the merge and security gates (canvas roles cannot run on Codex, and weak documents cost quota later).
 

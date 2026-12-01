@@ -12,7 +12,7 @@ Write only the **why** — the reasoning and rejected alternative. Never "what w
 
 ### 2026-12-01 — A delegated Codex role is confined by flags and fails closed
 
-A second agent runtime brings its own member-level settings: execpolicy rules that run commands outside the sandbox, and personal MCP servers that reach Plane. So execpolicy rules are ignored, sandbox network access is pinned off, servers other than codegraph and serena are switched off, serena is limited to its read tools, and an unreadable server list stops the run. A commit leaves the sandbox on an approval judged by a model, and the checks after a run detect only some of what such an approval could allow. Any config or script a hook runs is code run outside the sandbox, and the approved commit runs it before those checks. Rejected: loosening the sandbox to make `.git` writable.
+A second agent runtime brings its own member-level settings: execpolicy rules that run commands outside the sandbox, and personal MCP servers that reach Plane. So execpolicy rules are ignored, sandbox network access is pinned off, servers other than codegraph and serena are switched off, serena is limited to its read tools, and an unreadable server list stops the run. Codex hooks run outside the sandbox, so a planted `bunfig.toml` or edited guard ran with `.git` writable and the network open (spike). Hooks are therefore off, escalation is never allowed, and Codex never commits: the main session commits after reading the diff, and hook inputs a run planted are quarantined before control returns. Rejected: an approved commit by Codex (a model's judgment), and loosening the sandbox to make `.git` writable.
 
 ### 2026-11-25 — CI syncs work item state to Plane
 
