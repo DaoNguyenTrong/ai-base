@@ -4,6 +4,12 @@ All notable changes to this project are documented here. This file is compiled b
 
 ## [Unreleased]
 
+## [v1.1.1] - 2026-12-01
+
+### Changed
+
+- After a release, the merge of main into dev was changed to a direct push, and the CHANGELOG pull request is merged by the release command. (#12)
+
 ## [v1.1.0] - 2026-12-01
 
 ### Added

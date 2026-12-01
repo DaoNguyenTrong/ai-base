@@ -15,13 +15,13 @@ Managed by [Lefthook](https://lefthook.dev): config in root `lefthook.yml`. `bun
   6. `comments` runs `scripts/check-comments.ts --staged` last, so it reads the blobs after formatters re-staged them.
 - **commit-msg**: commitlint, Conventional Commits (`@commitlint/config-conventional`).
 
-`release/*` and `dev` are not blocked by the Lefthook branch guard: `release-kit:git-release` commits the CHANGELOG on `release/vX.Y.Z`. Nothing reaches `dev` without a PR, though: the Bash guard denies pushes to `dev`, and branch protection requires a PR on `main` and `dev`, so the post-release `main → dev` reconcile and quick release's CHANGELOG are PRs too (`devWrites: "pr"`; `CONTRIBUTING.md` § Repository Setup).
+`release/*` and `dev` are not blocked by the Lefthook branch guard: `release-kit:git-release` commits the CHANGELOG on `release/vX.Y.Z`. Nothing reaches `dev` without a PR, though: the Bash guard denies pushes to `dev`, and branch protection requires a PR on `main` and `dev`, so quick release's CHANGELOG is a PR (`devWrites: "push"` makes `git-release` try a push, the guard refuses it, and it falls back to a PR it merges itself). The one exception is the post-release merge of `main` into `dev`, which the guard lets through (below; `CONTRIBUTING.md` § Repository Setup).
 
 Glob gotcha: Lefthook's glob matcher (`gobwas/glob`) treats `dir/**/*` as requiring **at least one** intermediate directory, so it silently skips files directly in `dir/`. Match both depths with two patterns (see `prettier` in `lefthook.yml`), or use a bare `**` when there is no path prefix (see `secretlint`).
 
 ## Claude and Codex Bash guard
 
-`.claude/settings.json` and `.codex/hooks.json` run `scripts/claude-bash-guard.ts` before every Bash command. It parses the command (including `$()`, `&&`, `;`) and denies force pushes, pushes to `main`/`dev`, pushes outside `feature|fix|chore|hotfix|release/*` and `v*` tags, `--no-verify`, `git add -A`/`.`, `git commit -a`, `git branch -D`, `gh pr merge --admin/--auto/--delete-branch`, repo deletion, and commands it cannot parse. It always exits 0 and prints the decision. Tests: `scripts/claude-bash-guard.test.ts`.
+`.claude/settings.json` and `.codex/hooks.json` run `scripts/claude-bash-guard.ts` before every Bash command. It parses the command (including `$()`, `&&`, `;`) and denies force pushes, pushes to `main`, pushes to `dev` other than the post-release merge of `main` into `dev` (`git push <remote> dev` or `HEAD:dev`, no force flag, no other refspec, alone in its Bash call, no `-C` or `GIT_DIR`-style variable, and `<remote>/main` and `<remote>/dev` equal the remote's per `git ls-remote`; every commit it adds must be a two-parent merge whose second parent is in `<remote>/main` and whose tree equals the clean merge of its parents, except `CHANGELOG.md`; it fails closed, so fetch first), pushes outside `feature|fix|chore|hotfix|release/*` and `v*` tags, `--no-verify`, `git add -A`/`.`, `git commit -a`, `git branch -D`, `gh pr merge --admin/--auto/--delete-branch`, repo deletion, and commands it cannot parse. It always exits 0 and prints the decision. Tests: `scripts/claude-bash-guard.test.ts`.
 
 ## CI
 

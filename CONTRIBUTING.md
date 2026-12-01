@@ -8,7 +8,7 @@ The full process (stages, gates, risk tiers, roles) is in [`AGENTS.md`](AGENTS.m
 main ◄── release/vX.Y.Z ◄── dev ◄── feature/<module>-phase-<n>
   ▲            ▲                ◄── fix/*  chore/*  chore/<module>-docs
   │            └── fix/* (stabilization)
-  └── hotfix/* (from main)          after each release: chore/reconcile-main-* PR merges main → dev
+  └── hotfix/* (from main)          after each release: main is merged into dev by a guarded push
 ```
 
 | Branch | Purpose |
@@ -58,7 +58,7 @@ Handled by `release-kit:git-release` (`/git-release`; config in `.claude/release
 1. **Cut (on `dev`)** — runs the gate, cuts and pushes `release/vX.Y.Z`, and compiles the `## [vX.Y.Z]` CHANGELOG section on the release branch from the merged PRs' `## Changelog` sections.
 2. **Stabilize** — QA bugs are fixed on `fix/*` from `release/vX.Y.Z`, PR'd back into it; `pr-reviewer` reviews, the Release manager merges.
 3. **Ship (on `release/vX.Y.Z`)** — runs the mandatory gate, opens and merges the `release/vX.Y.Z → main` PR after confirmation, then tags `origin/main`. The tag triggers `.github/workflows/release.yml`.
-4. **Reconcile** — `git-release` opens a `chore/reconcile-main-<version>` PR merging `main` into `dev` (`devWrites: "pr"`); the Release manager merges it with a merge commit.
+4. **Reconcile** — the main session merges `origin/main` into `dev` and pushes it (two Bash calls: `git checkout dev && git pull --ff-only && git merge origin/main`, then `git push origin dev` alone); the Bash guard allows only such a merge. No reconcile PR.
 
 `/git-release quick` releases `dev → main` in one pass with no stabilization window; use it only when no separate QA sign-off is needed. Hotfix: `hotfix/<name>` from `main`, reviewed by `code-reviewer`, then `/git-release` on the hotfix branch.
 
