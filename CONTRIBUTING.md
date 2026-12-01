@@ -58,7 +58,7 @@ Handled by `release-kit:git-release` (`/git-release`; config in `.claude/release
 1. **Cut (on `dev`)** — runs the gate, cuts and pushes `release/vX.Y.Z`, and compiles the `## [vX.Y.Z]` CHANGELOG section on the release branch from the merged PRs' `## Changelog` sections.
 2. **Stabilize** — QA bugs are fixed on `fix/*` from `release/vX.Y.Z`, PR'd back into it; `pr-reviewer` reviews, the Release manager merges.
 3. **Ship (on `release/vX.Y.Z`)** — runs the mandatory gate, opens and merges the `release/vX.Y.Z → main` PR after confirmation, then tags `origin/main`. The tag triggers `.github/workflows/release.yml`.
-4. **Reconcile** — the main session merges `origin/main` into `dev` and pushes it (`git checkout dev && git pull --ff-only && git merge origin/main && git push origin dev`); the Bash guard allows only such a merge. No reconcile PR.
+4. **Reconcile** — the main session merges `origin/main` into `dev` and pushes it (two Bash calls: `git checkout dev && git pull --ff-only && git merge origin/main`, then `git push origin dev` alone); the Bash guard allows only such a merge. No reconcile PR.
 
 `/git-release quick` releases `dev → main` in one pass with no stabilization window; use it only when no separate QA sign-off is needed. Hotfix: `hotfix/<name>` from `main`, reviewed by `code-reviewer`, then `/git-release` on the hotfix branch.
 

@@ -576,6 +576,113 @@ describe('claude-bash-guard push of the main-into-dev merge', () => {
       expect(s.verdict(command)).not.toBeNull()
   })
 
+  test('denies the push unless it is the only command of the call', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    for (const command of [
+      'git status && git push origin dev',
+      'git push origin dev && git push origin main',
+      'git push origin dev; echo x',
+      'echo x | git push origin dev',
+      'git push origin dev || true',
+      '(git push origin dev)',
+      'echo $(git push origin dev)',
+      'bash -c "git push origin dev"',
+      "eval 'git push origin dev'",
+      'env git push origin dev',
+      'cd /tmp && git push origin dev',
+      'GIT_TRACE=1 git push origin dev',
+    ]) {
+      const reason = s.verdict(command)
+      expect(reason).not.toBeNull()
+    }
+    expect(s.verdict('git status && git push origin dev')).toContain('as its own command')
+  })
+
+  test('denies a repository redirected by -C or a GIT_* location variable', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    for (const name of [
+      'GIT_DIR',
+      'GIT_WORK_TREE',
+      'GIT_NAMESPACE',
+      'GIT_COMMON_DIR',
+      'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+      'GIT_REPLACE_REF_BASE',
+    ])
+      expect(s.verdict(`${name}=/tmp/x git push origin dev`)).not.toBeNull()
+    expect(s.verdict(`git -C ${s.work} push origin dev`)).not.toBeNull()
+    expect(s.verdict(`env -C ${s.work} git push origin dev`)).not.toBeNull()
+  })
+
+  test('denies when the guard process itself runs with a GIT_* location variable', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    process.env.GIT_REPLACE_REF_BASE = 'refs/replace/'
+    try {
+      expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    } finally {
+      delete process.env.GIT_REPLACE_REF_BASE
+    }
+    expect(s.verdict('git push origin dev')).toBeNull()
+  })
+
+  test('accepts only dev or refs/heads/dev as the destination and HEAD, dev or refs/heads/dev as the source', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    for (const command of [
+      'git push origin refs/dev',
+      'git push origin dev:refs/dev',
+      'git push origin refs/dev:dev',
+      'git push origin heads/dev',
+      'git push origin HEAD:heads/dev',
+      'git push origin @:dev',
+      'git push origin HEAD~1:dev',
+    ])
+      expect(s.verdict(command)).not.toBeNull()
+  })
+
+  test('denies a replace ref that rewrites a commit of the pushed range', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    const tree = 'HEAD^{tree}'
+    const plain = s.run('commit-tree', '-p', 'origin/dev', '-m', 'squash', tree).out.trim()
+    const fake = s.run('commit-tree', '-p', 'origin/dev', '-p', 'origin/main', '-m', 'fake', tree).out.trim()
+    s.must('reset', '-q', '--hard', plain)
+    s.must('replace', plain, fake)
+    expect(s.run('rev-list', '--parents', '-n', '1', plain).out.trim().split(' ')).toHaveLength(3)
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies when the remote dev or main differs from the tracking ref', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    const other = s.run('commit-tree', '-m', 'x', 'HEAD^{tree}').out.trim()
+    for (const branch of ['dev', 'main']) {
+      const before = s.run('rev-parse', `origin/${branch}`).out.trim()
+      s.must('push', '-q', 'origin', `${other}:refs/heads/${branch}`, '--force')
+      s.must('update-ref', `refs/remotes/origin/${branch}`, before)
+      expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+      s.must('push', '-q', 'origin', `${before}:refs/heads/${branch}`, '--force')
+      expect(s.verdict('git push origin dev')).toBeNull()
+    }
+  })
+
+  test('denies a remote with a pushurl, a pushInsteadOf rule or a non-default fetch refspec', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.must('config', 'remote.origin.pushurl', '/tmp/elsewhere.git')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    s.must('config', '--unset', 'remote.origin.pushurl')
+    s.must('config', 'url./tmp/.pushInsteadOf', '/nowhere/')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    s.must('config', '--unset', 'url./tmp/.pushInsteadOf')
+    expect(s.verdict('git push origin dev')).toBeNull()
+    s.must('config', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
   test('denies when the remote-tracking refs are missing', () => {
     const s = setup()
     s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')

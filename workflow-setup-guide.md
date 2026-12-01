@@ -1091,7 +1091,7 @@ Việc cỡ S: "Sửa lỗi Z (cỡ S)". Phiên chính giao cho `implementer` v�
 | `pr-reviewer` nạp `code-review` chạy nền, lỗi mất dữ liệu lộ ra sau khi đã merge | Ghi rõ skill không được nạp; chỉ merge khi mọi kiểm tra đã xong trong lượt chạy |
 | `gh pr merge --delete-branch` xoá cả nhánh local và đổi checkout dùng chung | Cấm trong guard; dọn nhánh theo §6.8 |
 | PR tài liệu gộp với tooling bị kẹt chờ phần chậm nhất | Mỗi PR một mục đích (§6.8) |
-| PR reconcile `main → dev` có diff rỗng mà vẫn tốn một lượt merge | Không mở PR: sau release chạy `git checkout dev && git pull --ff-only && git merge origin/main && git push origin dev`; guard chỉ cho đúng dạng merge này |
+| PR reconcile `main → dev` có diff rỗng mà vẫn tốn một lượt merge | Không mở PR: sau release chạy hai lệnh Bash riêng: `git checkout dev && git pull --ff-only && git merge origin/main`, rồi `git push origin dev` đứng một mình; guard chỉ cho đúng dạng merge này |
 | Công cụ symbol bỏ sót nơi gọi trong một loại tệp | Kiểm chứng trên stack mới (§9.3) |
 | Worktree thiếu cấu hình gitignore và client sinh tự động | `.claude/reference/worktrees.md`; không tạo worktree cho skill run |
 | Build song song hỏng vì `obj/` dùng chung | Subagent build tuần tự; ghi trong `commands.md` |

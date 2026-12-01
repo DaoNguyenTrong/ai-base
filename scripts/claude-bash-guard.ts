@@ -17,7 +17,8 @@ const REASON = {
   reconcile:
     'A push to dev is allowed only as the post-release merge of main into dev: fetch first ' +
     '(`git fetch origin`), then `git merge origin/main` on dev (a clean merge; only CHANGELOG.md may be ' +
-    'resolved by hand), then `git push origin dev` with no force flag. Anything else goes through a PR.',
+    'resolved by hand), then run the push to dev as its own command: `git push origin dev` with no force flag, ' +
+    'no other command in the call and no GIT_DIR-style variable or -C. Anything else goes through a PR.',
   push:
     'git push may target only feature/*, fix/*, chore/*, hotfix/* or release/* branches (HEAD is the current ' +
     'branch) and v* tags, with -u, --dry-run, -q, -v, -o, --delete, --tags, --force-with-lease or ' +
@@ -61,6 +62,8 @@ export type GuardContext = {
   repoRoot(dir: string): string | null
   // Null when pushing `source` to dev of `remote` is a pure merge of main into dev; else why not.
   reconcile?(dir: string, remote: string, source: string): string | null
+  // True only while checking a call that holds one bare `git ...` command and nothing else.
+  sole?: boolean
 }
 
 type Input = 'pipe' | 'heredoc' | 'herestring' | null
@@ -433,7 +436,7 @@ function checkDestination(ref: string, deletes: boolean, currentBranch: () => st
   return ALLOWED_BRANCH.test(target) ? null : REASON.push
 }
 
-const DEV_REF = /^(refs\/)?(heads\/)?dev$/
+const DEV_REF = /^(refs\/heads\/)?dev$/
 
 // A push of dev to dev (`dev`, `dev:dev`, `HEAD:dev`, refs/heads/ forms), the only shape the exception covers.
 function devPushSource(refspec: string): string | null {
@@ -444,6 +447,16 @@ function devPushSource(refspec: string): string | null {
   if (source === 'HEAD') return 'HEAD'
   return DEV_REF.test(source) ? 'refs/heads/dev' : null
 }
+
+const GIT_LOCATION_ENV = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_NAMESPACE',
+  'GIT_COMMON_DIR',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_REPLACE_REF_BASE',
+]
 
 function checkPush(
   args: string[],
@@ -582,8 +595,10 @@ function checkGit(args: string[], env: string[], context: GuardContext): string 
     if (arg === '-c' || arg === '--config-env') configs.push(args[++i] ?? '')
     else if (arg.startsWith('-c')) configs.push(arg.slice(2))
     else if (arg.startsWith('--config-env=')) configs.push(arg.slice('--config-env='.length))
-    else if (arg === '-C') dir = resolve(dir, args[++i] ?? '')
-    else if (['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source'].includes(arg)) {
+    else if (arg === '-C') {
+      dir = resolve(dir, args[++i] ?? '')
+      redirected = true
+    } else if (['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source'].includes(arg)) {
       redirected = true
       i++
     } else if (/^--(git-dir|work-tree|namespace|super-prefix|attr-source)=/.test(arg)) redirected = true
@@ -603,7 +618,11 @@ function checkGit(args: string[], env: string[], context: GuardContext): string 
         rest,
         () => context.currentBranch(dir),
         (remote, source) =>
-          redirected || !context.reconcile ? REASON.longLivedPush : context.reconcile(dir, remote, source),
+          redirected || !context.reconcile
+            ? REASON.longLivedPush
+            : !context.sole || env.some((name) => GIT_LOCATION_ENV.includes(name))
+              ? REASON.reconcile
+              : context.reconcile(dir, remote, source),
       )
     case 'commit':
       return checkCommit(rest, isRoot)
@@ -735,12 +754,27 @@ function git(dir: string, ...args: string[]): string | null {
 
 type GitResult = { code: number; out: string }
 
+// --no-replace-objects: a replace ref must not change what the checks below see.
 function gitRun(dir: string, ...args: string[]): GitResult {
-  const proc = Bun.spawnSync(['git', '-C', dir, ...args], { stderr: 'ignore' })
-  return { code: proc.exitCode, out: proc.stdout.toString().trim() }
+  const proc = Bun.spawnSync(['git', '--no-replace-objects', '-C', dir, ...args], { stderr: 'ignore', timeout: 5000 })
+  return { code: proc.exitCode ?? 1, out: proc.stdout.toString().trim() }
 }
 
 const CHANGELOG = 'CHANGELOG.md'
+
+// The remote's real main and dev must equal the local tracking refs, and the remote must be plain.
+function remoteIsTrusted(dir: string, remote: string, main: string, tip: string): boolean {
+  const ok = (r: GitResult) => (r.code === 0 ? r.out : null)
+  if (GIT_LOCATION_ENV.some((name) => process.env[name])) return false
+  if (gitRun(dir, 'config', '--get-all', `remote.${remote}.pushurl`).code !== 1) return false
+  if (gitRun(dir, 'config', '--get-regexp', '^url\\..*\\.pushinsteadof$').code !== 1) return false
+  const fetch = ok(gitRun(dir, 'config', '--get-all', `remote.${remote}.fetch`))
+  if (fetch !== `+refs/heads/*:refs/remotes/${remote}/*`) return false
+  const listed = ok(gitRun(dir, 'ls-remote', remote, 'refs/heads/main', 'refs/heads/dev'))
+  if (!listed) return false
+  const heads = new Map(listed.split('\n').map((line) => line.split('\t').reverse() as [string, string]))
+  return heads.get('refs/heads/main') === main && heads.get('refs/heads/dev') === tip && heads.size === 2
+}
 
 // Fail closed: any git error, missing ref or unexpected shape returns REASON.reconcile.
 export function reconcileReason(dir: string, remote: string, source: string): string | null {
@@ -752,6 +786,7 @@ export function reconcileReason(dir: string, remote: string, source: string): st
   const tip = commit(`refs/remotes/${remote}/dev`)
   const src = commit(source)
   if (!main || !tip || !src) return REASON.reconcile
+  if (!remoteIsTrusted(dir, remote, main, tip)) return REASON.reconcile
   const listed = ok(gitRun(dir, 'rev-list', src, '--not', tip, main))
   if (!listed) return REASON.reconcile
   const pushed = listed.split('\n')
@@ -790,8 +825,10 @@ export function gitContext(cwd: string): GuardContext {
 // The deny reason for a shell command string, or null when it may run. Throws when it can't parse.
 export function check(command: string, context = gitContext(process.cwd()), depth = 0): string | null {
   if (depth > MAX_DEPTH) throw new Error('nested too deeply')
-  for (const parsed of new ShellParser(command).parse()) {
-    const reason = checkSimple(parsed, context, depth)
+  const commands = new ShellParser(command).parse()
+  const sole = depth === 0 && commands.length === 1 && commands[0].words[0] === 'git' && /^git\s/.test(command.trim())
+  for (const parsed of commands) {
+    const reason = checkSimple(parsed, { ...context, sole }, depth)
     if (reason) return reason
   }
   return null
