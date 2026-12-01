@@ -389,6 +389,46 @@ describe('script limits', () => {
     expect(violations(run(l, reviewer(l))).join('\n')).toContain('.claude')
   })
 
+  test.each([
+    ['appends to', 'echo x >> .claude/decisions.md', true],
+    ['replaces', 'echo x > ../tmp; mv ../tmp .claude/decisions.md', true],
+    ['creates', 'echo x > .claude/decisions.md', false],
+  ])('lets only the implementer through when it %s .claude/decisions.md', (_, change, exists) => {
+    for (const [args, code] of [
+      [undefined, 0],
+      [reviewer, 4],
+    ] as const) {
+      const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+      if (exists) commit(l, '.claude/decisions.md')
+      const result = run(l, args?.(l))
+      expect(result.code).toBe(code)
+      if (code === 0) expect(violations(result)).toEqual([])
+      else expect(violations(result).join('\n')).toContain('.claude')
+    }
+  })
+
+  test.each([
+    ['writes another file beside it', 'echo x >> .claude/decisions.md; echo x > .claude/new.md', '.claude/new.md'],
+    [
+      'writes a nested decisions.md',
+      'mkdir .claude/sub; echo x > .claude/sub/decisions.md',
+      '.claude/sub/decisions.md',
+    ],
+    ['deletes another file', 'rm .claude/kept', '.claude/kept'],
+    ['renames another file onto it', 'mv .claude/kept .claude/decisions.md', '.claude/kept'],
+    ['deletes it', 'rm .claude/decisions.md', '.claude/decisions.md'],
+    ['makes it a symlink', 'ln -sf kept .claude/decisions.md', '.claude/decisions.md'],
+  ])('exits 4 when the implementer %s', (_, change, path) => {
+    const l = layout({ exec: `${change}; ${WRITE_REPORT}` })
+    writeFileSync(join(l.repo, '.claude/kept'), 'x')
+    writeFileSync(join(l.repo, '.claude/decisions.md'), 'x')
+    l.git('add', '.claude/kept', '.claude/decisions.md')
+    l.git('commit', '-q', '-m', 'add')
+    const result = run(l)
+    expect(result.code).toBe(4)
+    expect(violations(result).join('\n')).toContain(path)
+  })
+
   test('allows other files and anything under verify-output', () => {
     const l = layout({ exec: `${writes('verify-output/x/.env')}; ${writes('src/env.ts')}` })
     const result = run(l)

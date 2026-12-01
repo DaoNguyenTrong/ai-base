@@ -44,6 +44,8 @@ const SERENA_READ_TOOLS =
 const WATCHED_DIRS = ['.claude', '.codex', '.agents', 'node_modules']
 const GUARDED_FILES = ['scripts/claude-bash-guard.ts', '.codex/hooks.json', 'lefthook.yml', '.claude/settings.json']
 const WATCHED_REFS = ['refs/heads/main', 'refs/heads/dev']
+// The implementer's agent file requires entries here, so writing it is not a violation for that role.
+const DECISION_LOG = '.claude/decisions.md'
 
 const isRole = (value: unknown): value is Role => ROLES.includes(value as Role)
 
@@ -181,8 +183,12 @@ function runCodex(root: string, role: Role, prompt: string, report: string, log:
   return run.status === 0 && existsSync(report) && readFileSync(report, 'utf8').trim() !== ''
 }
 
+const claudeEntries = (root: string): string[] =>
+  existsSync(join(root, '.claude')) ? readdirSync(join(root, '.claude')).map((name) => `.claude/${name}`) : []
+
 function snapshot(root: string) {
   return {
+    claude: claudeEntries(root),
     head: git(root, 'rev-parse', 'HEAD'),
     branch: git(root, 'symbolic-ref', '-q', 'HEAD'),
     status: git(root, 'status', '--porcelain', '--untracked-files=all'),
@@ -218,10 +224,25 @@ function differs(root: string, commit: string, path: string): boolean {
   return !stat.isFile() || git(root, 'hash-object', '--', path) !== committed
 }
 
+// Creating or replacing the log also touches .claude/ itself, so removals there are found by name instead.
+function writes(root: string, role: Role, before: string[], since: bigint): string[] {
+  const written = writtenSince(root, since)
+  const is = (path: string, kind: 'isFile' | 'isDirectory') =>
+    lstatSync(join(root, path), { throwIfNoEntry: false })?.[kind]() === true
+  if (role !== 'implementer') return written.map((path) => `${path} was written`)
+  const allowed = (path: string) =>
+    (path === DECISION_LOG && is(path, 'isFile')) || (path === '.claude' && is(path, 'isDirectory'))
+  const now = new Set(claudeEntries(root))
+  return [
+    ...written.filter((path) => !allowed(path)).map((path) => `${path} was written`),
+    ...before.filter((path) => !now.has(path)).map((path) => `${path} was removed`),
+  ]
+}
+
 function violations(root: string, role: Role, before: ReturnType<typeof snapshot>, since: bigint): string[] {
   const after = snapshot(root)
   const start = before.head!
-  const found = writtenSince(root, since).map((path) => `${path} was written`)
+  const found = writes(root, role, before.claude, since)
   for (const path of GUARDED_FILES) {
     if (differs(root, start, path)) found.push(`${path} differs from the starting commit`)
   }
