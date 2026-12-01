@@ -132,6 +132,7 @@ Trong Claude Code:
 | `playwright` | điều khiển trình duyệt (web) |
 | Công cụ e2e trên thiết bị 📱 | Maestro, Detox, Patrol, XCUITest/Espresso, tuỳ stack |
 | Claude Design (Artifact) | canvas thiết kế cho `ui-designer` |
+| Codex CLI | chạy một số vai thay Claude để đỡ tốn quota và có góc review từ model khác (§14.1); mỗi người tự đăng nhập |
 
 ### 3.3 Viết `AI_TOOLS_SETUP.md` cho project mới
 
@@ -270,12 +271,12 @@ Việc S hoá ra cần đổi hành vi thì dừng và nâng lên M.
 | Hạng | Thay đổi | Kiểm tra |
 |---|---|---|
 | 0 | Tài liệu, locale, tệp sinh tự động, chỉ test | Chỉ CI; phiên chính tự xem diff |
-| 1 | Hành vi thường ở vùng không nhạy cảm | `implementer` Sonnet; một lượt `pr-reviewer` Sonnet cho cả PR của phase |
-| 2 | Xác thực, token, phiên, quyền, tách tenant, khoá và đồng thời, migration, CI và hook, chính script tính hạng ⚙️📱 | `appsec` review tech design; reviewer Opus sau từng task; khoảng 5 lỗi cài thử (mutation); `pr-reviewer` chạy Opus; người dùng merge |
+| 1 | Hành vi thường ở vùng không nhạy cảm | `implementer` Sonnet (hoặc Codex khi bật, §14.1); một lượt `pr-reviewer` Sonnet cho cả PR của phase |
+| 2 | Xác thực, token, phiên, quyền, tách tenant, khoá và đồng thời, migration, CI và hook, chính script tính hạng ⚙️📱 | `appsec` review tech design; reviewer Opus sau từng task; khoảng 5 lỗi cài thử (mutation); `pr-reviewer` chạy Opus; người dùng merge. Khi bật §14.1: thêm một lượt `code-reviewer` trên Codex, không thay Opus |
 
 Hạng là hạng cao nhất trong các tệp của thay đổi, do `bun scripts/risk-tier.ts --base origin/dev` tính. Người làm được nâng hạng, không được hạ.
 
-Ở DAONT-BASE, hạng 2 còn gồm `package.json`, lockfile, `Dockerfile`, `docker-compose*`, `.env*`, tệp cấu hình ứng dụng và `.claude/settings*.json` (`risk-tier.ts` § `TIER2_PATHS`).
+Ở DAONT-BASE, hạng 2 còn gồm `package.json`, lockfile, `Dockerfile`, `docker-compose*`, `.env*`, tệp cấu hình ứng dụng và `.claude/settings*.json` (`risk-tier.ts` § `TIER2_PATHS`). AI-BASE thêm `HOOK_FILES`: mọi tệp mà hook git hoặc Bash guard chạy hay đọc làm cấu hình (`bunfig.toml`, `package.json`, `tsconfig*.json` ở mọi tầng, cấu hình lefthook, commitlint, prettier, secretlint, `check-comments.ts`, `claude-bash-guard.ts`), vì sửa chúng là chạy được mã ở lần commit sau.
 
 Hai cơ chế độc lập, đừng gộp làm một:
 - **Hạng** (script) quyết định ai review và review bằng model nào.
@@ -288,7 +289,7 @@ Ví dụ: `.claude/agents/*.md` và `AGENTS.md` là hạng 0 (tài liệu), như
 - Không vào giai đoạn sau khi giai đoạn trước chưa duyệt.
 - Sửa một tài liệu đã duyệt thì đưa nó về *In review*, tăng phiên bản, và xét lại tài liệu hạ nguồn. Sửa dòng liên kết hoặc metadata không tính.
 - Sau 3 lượt sửa PR vẫn chưa đạt thì `ESCALATE`: chỉ ra tài liệu cần nghĩ lại, không có lượt sửa thứ 4.
-- **Vùng cần người dùng** ⚙️: danh sách đường dẫn và chủ đề mà `pr-reviewer` không tự merge, gồm auth, `.claude/`, `.github/`, `AGENTS.md`, CI, hook, migration, cấu hình triển khai, và sửa hay xoá mục cũ của `decisions.md`.
+- **Vùng cần người dùng** ⚙️: danh sách đường dẫn và chủ đề mà `pr-reviewer` không tự merge, gồm auth, `.claude/`, `.github/`, `AGENTS.md`, CI, hook, migration, cấu hình triển khai, `scripts/delegate-agent.ts` và `.claude/delegate*.json`, và sửa hay xoá mục cũ của `decisions.md`.
 
 ### 6.5 Lệch thiết kế khi triển khai
 
@@ -345,6 +346,7 @@ Giữa module, chỉ sửa lỗi quy trình đang chặn việc. Ý cải tiến
 - Opus dùng cho brainstorming, lập kế hoạch và review hạng 2.
 - Khi kế hoạch đã duyệt, đề nghị người dùng chuyển sang `/model sonnet` để chạy. Phiên chính không tự đổi model.
 - Mỗi phase chạy trong một phiên mới, tiếp tục từ ledger `.superpowers/sdd/<kế hoạch>/progress.md`.
+- Giao `implementer` hạng 0–1 và `business-analyst` cho Codex (§14.1) để bớt quota Claude. Phiên chính vẫn chạy Claude và vẫn là phần tốn nhất; đo trước và sau trên một phase thật.
 
 ---
 
@@ -443,14 +445,14 @@ Do `superpowers:writing-plans` viết. Đầu kế hoạch ghi các lệnh ngư�
 | Agent | Vai | Quyền ghi | Model | Ghi chú khi đổi stack |
 |---|---|---|---|---|
 | `product-manager` | Viết persona và PRD | chỉ `docs/prd/` | mặc định | 🔒 Gần như giữ nguyên |
-| `business-analyst` | Review PRD/persona; biến yêu cầu thành AC; tìm quy tắc thiếu | chỉ đọc | nên `sonnet` | 🔒 |
+| `business-analyst` | Review PRD/persona; biến yêu cầu thành AC; tìm quy tắc thiếu | chỉ đọc | nên `sonnet`; hoặc Codex (§14.1) | 🔒 |
 | `solution-architect` | Trả lời câu hỏi thay người dùng; chuyển lên những câu thuộc người dùng | chỉ đọc | mặc định/Opus | ⚙️ Viết lại "Who you are" theo stack và kiểu sản phẩm 📱 |
 | `ui-designer` | Thiết kế trên canvas, gắn mã yêu cầu | canvas | mặc định | ⚙️ Viết lại toàn bộ phần ngôn ngữ thiết kế, giữ các quy tắc chung |
 | `tech-lead` | Viết `docs/tech/` | chỉ `docs/tech/` | mặc định | ⚙️ Quy tắc kiến trúc theo stack |
-| `implementer` | Làm một task của kế hoạch, hoặc một việc S | mã sản phẩm | `sonnet` | ⚙️ Lệnh verify, công cụ định hướng |
+| `implementer` | Làm một task của kế hoạch, hoặc một việc S | mã sản phẩm | `sonnet`; hạng 0–1 có thể chạy Codex (§14.1) | ⚙️ Lệnh verify, công cụ định hướng |
 | `qa-<platform>` | Viết test cho một nền tảng, dựa trên router/locale/testid thật | test | nên `sonnet` | ⚙️📱 Một agent cho mỗi nền tảng có UI riêng |
 | `sdet` | Chứng minh bản sửa test chập chờn bằng chạy lặp, tắt retry | chỉ đọc | nên `sonnet` | ⚙️ Lệnh chạy lặp theo framework |
-| `code-reviewer` | Review diff theo bảng rule của repo | chỉ đọc | `sonnet` (Opus cho hạng 2) | ⚙️ Bảng "vùng → rule → kiểm gì" |
+| `code-reviewer` | Review diff theo bảng rule của repo | chỉ đọc | `sonnet` (Opus cho hạng 2); thêm một lượt Codex cho hạng 2 (§14.1) | ⚙️ Bảng "vùng → rule → kiểm gì" |
 | `pr-reviewer` | Cổng merge vào `dev`: PASS, CHANGES_REQUESTED, NEEDS_HUMAN, NOT_READY, ESCALATE | merge `dev` | `sonnet` (Opus cho hạng 2) | ⚙️ Tên check CI, vùng cần người dùng |
 | `appsec` | Review tech design và code nhạy cảm | chỉ đọc | phiên chính truyền `model: opus` | ⚙️ Liệt kê đường cấp token thật của project 📱 |
 
@@ -652,6 +654,7 @@ Viết bằng TypeScript chạy với Bun, có test `*.test.ts` chạy bằng `b
 | `risk-tier.ts` | Tính hạng 0/1/2 từ đường dẫn (`TIER2_PATHS`, `TIER0_PATHS`, `TEST_PATHS`), tên tệp (`SENSITIVE_WORDS`) và nội dung dòng thay đổi (`TIER2_CONTENT`). Có chế độ `--fix-ratio <dải>` cho retro | Danh sách đường dẫn, từ nhạy cảm, mẫu nội dung theo stack 📱 (§16.4) |
 | `check-prd-approval.ts` | PRD *Approved* có dòng BA review trước dòng duyệt, và chỉ có `metadata` sau đó | Tên cột và nhãn nguồn nếu đổi ngôn ngữ |
 | `check-personas.ts` | Có PRD module mà `00-personas.md` chưa *Approved* thì báo lỗi | — |
+| `delegate-agent.ts` | Chạy `implementer`, `code-reviewer` hoặc `business-analyst` trên Codex CLI với cờ cố định, rồi kiểm sau khi chạy (§14.1). Hạng 2, vùng cần người dùng | Không cần thay theo stack; danh sách tệp hook nằm ở `risk-tier.ts` § `HOOK_FILES` |
 | `check-comments.ts` | Không khối comment nào quá 3 dòng hoặc dòng quá 120 ký tự; có chế độ `--staged` | Ba hằng số: `SOURCE` (đuôi tệp được quét; hiện có `ts, vue, cs, css`…, chưa có `dart, kt, swift, py`), `GENERATED` (thư mục sinh tự động, được bỏ qua) và `DIRECTIVE` (comment chỉ thị như `eslint-disable`, `#pragma`, không tính). Thêm cú pháp comment của ngôn ngữ mới (`#`, `///`) nếu có |
 
 Thêm script khi retro phát hiện lỗi lặp (§6.11). Ví dụ: kiểm tham chiếu `tệp § mục` hỏng, nếu lỗi này xuất hiện hai lần.
@@ -711,6 +714,35 @@ Mục `## Changelog` có từng dòng dạng `- Added|Changed|Deprecated|Removed
 - `.codex/hooks.json`: chạy cùng `claude-bash-guard.ts`. Hook mới phải được trust bằng `/hooks`.
 - `.agents/skills/<name>/`: bản skill cho Codex, trỏ về `.claude/skills/` hoặc `.claude/commands/`.
 - `AGENTS.md` § Codex có bảng đổi tên tool (Read/Edit → công cụ có sẵn; `mcp__codegraph__…` → tool `codegraph_explore`; Artifact → không có, dừng và báo) và bảng đổi tên skill.
+
+### 14.1 Giao vai cho Codex từ phiên Claude (tuỳ chọn, từng máy)
+
+Phiên chính vẫn là Claude, nhưng gọi Codex chạy một số vai qua `scripts/delegate-agent.ts`. Mục đích: bớt quota Claude, và người viết với người review là hai model khác nhau. Quy tắc đầy đủ ở `docs/process/lifecycle.md` § Delegating to Codex; mục này chỉ tóm tắt.
+
+| Việc | Chạy trên | Review |
+|---|---|---|
+| Task hạng 0–1 hoặc việc S | Codex `implementer` | như bảng hạng; `pr-reviewer` vẫn chạy Claude Sonnet |
+| Task hạng 2 | Claude `implementer` | Claude Opus, **thêm** Codex `code-reviewer` |
+| Review PRD, persona, release plan; yêu cầu tính năng | Codex `business-analyst` | phiên chính đọc báo cáo |
+
+Các vai còn lại giữ Claude: `pr-reviewer` và `appsec` là cổng; `ui-designer`, `product-manager`, `tech-lead` cần Artifact; `solution-architect` trả lời thay người dùng.
+
+**Bật** (mỗi người, không commit):
+1. Chép `.claude/delegate.example.json` thành `.claude/delegate.json` (đã gitignore), giữ các vai muốn giao.
+2. Đăng nhập Codex bằng tài khoản riêng.
+3. Muốn giao `implementer` thì thêm `"implementerSandbox": "none"` và trust hook bằng `/hooks` trong Codex. Tệp mẫu cố tình không có dòng này, để người chép template không vô tình nhận chế độ không sandbox.
+
+**Gọi**: `bun scripts/delegate-agent.ts <vai> --brief <tệp>`, chạy nền (`run_in_background`) rồi chờ xong. Mã thoát: 0 có báo cáo; 2 bị từ chối trước khi chạy; 3 vai chưa được giao, dùng agent Claude; 4 Codex lỗi, hết quota hoặc vi phạm giới hạn, **xem trước** rồi mới dùng agent Claude.
+
+**Giới hạn**:
+- Reviewer: `-s read-only`, tắt hook, không xin quyền, không mạng; mọi MCP tắt trừ `codegraph` và `serena` (chỉ tool đọc).
+- `implementer`: **không sandbox** (`--dangerously-bypass-approvals-and-sandbox`), hook bật để Bash guard còn chặn lệnh git/`gh` cấm; được commit local trên nhánh làm việc, không push, không đổi nhánh. Cần tree sạch và không chạy trên `main`/`dev`.
+- Sau khi chạy, script chỉ **phát hiện**: đổi nhánh, `main`/`dev` bị đụng, tệp hook hoặc script kiểm tra bị sửa, ghi vào `.claude/`, `.codex/`, `node_modules/`, `.env*`, để lại tệp chưa commit.
+- Không giao task sửa `.claude/` (trừ `decisions.md`), `.codex/`, tệp hook, `delegate-agent.ts`, `risk-tier.ts`, `test-gate.sh`: lượt chạy sẽ kết thúc bằng exit 4.
+
+**Rủi ro đã chấp nhận**: `implementer` chạy với toàn quyền của tài khoản thành viên (đọc bí mật trong `~`, dùng credential `gh`/git, có mạng, nhận biến môi trường); code gửi sang OpenAI. Mỗi thành viên tự quyết khi bật.
+
+**Vì sao không sandbox**: thử ngày 2026-12-01 cho thấy hook của Codex chạy **ngoài** sandbox, nên một `bunfig.toml` cài vào hoặc guard bị sửa vẫn ghi được `.git` và ra mạng. Các bản có sandbox cần cách ly tệp, và lần review nào cũng tìm ra đường lách mới, nên quyết định là chấp nhận rủi ro thay vì thêm lớp chặn.
 
 ---
 
@@ -794,6 +826,7 @@ done
 |---|---|
 | `.claude/settings.json`, `agents/`, `rules/`, `skills/`, `commands/`, `release-kit.json` | `.claude/settings.local.json` (quyền và MCP cá nhân) |
 | `.codex/`, `lefthook.yml`, scripts | `.codegraph/`, `.serena/cache`, ledger `.superpowers/` |
+| `.claude/delegate.example.json` | `.claude/delegate.json` (vai giao cho Codex, chấp nhận chạy không sandbox) |
 | `AI_TOOLS_SETUP.md` | token, bí mật, cấu hình máy |
 
 Phần nhóm cần thống nhất nhưng không commit được, như plugin cá nhân và `~/.claude/CLAUDE.md` (quy tắc chọn model, nhịp chạy subagent), thì ghi vào `AI_TOOLS_SETUP.md` § "Cấu hình cá nhân khuyến nghị".
@@ -1010,7 +1043,7 @@ Sau khi chép, `grep -rn "StarterKit\|DAONT-BASE\|backend/\|frontend/\|FEEDBACK-
 - [ ] Chép 11 tệp agent. Đổi tên project; viết lại phần ⚙️ theo §8.1; 📱 tạo `qa-<platform>`.
 - [ ] Viết rule theo §9.2: `testing.md`, `commands.md` và `architecture.md` trước, kèm test kiến trúc.
 - [ ] Sửa `.claude/commands/git-accept.md` theo tên check ở pha 4. Viết generator `new-<slice>` khi đã có lát cắt đầu tiên làm mẫu.
-- [ ] (Tuỳ chọn) Tạo lớp Codex (§14).
+- [ ] (Tuỳ chọn) Tạo lớp Codex (§14), và nếu muốn giao vai cho Codex thì chạy thử `delegate-agent.ts` một lần cho mỗi vai (§14.1).
 - **Xong khi:**
   - mọi tham chiếu `tệp § mục` trong `AGENTS.md`, `lifecycle.md` và các tệp agent trỏ tới tệp và mục có thật (B.6 cho prompt kiểm);
   - một việc cỡ S thử chạy trọn vòng mà không phải sửa tay: một chỉnh sửa tài liệu qua `/git-accept`, và một thay đổi mã nhỏ qua `implementer` rồi `pr-reviewer`.
@@ -1065,6 +1098,8 @@ Việc cỡ S: "Sửa lỗi Z (cỡ S)". Phiên chính giao cho `implementer` v�
 | Build song song hỏng vì `obj/` dùng chung | Subagent build tuần tự; ghi trong `commands.md` |
 | Glob của Lefthook bỏ sót tệp ở tầng đầu | Dùng hai mẫu glob (§11.3) |
 | Quy tắc chép ở nhiều nơi rồi lệch nhau | Mỗi quy tắc một nơi; tham chiếu bằng `§` |
+| Tưởng sandbox của Codex chặn được mọi thứ, trong khi hook của Codex chạy ngoài sandbox | Thử thật trước khi dựa vào sandbox; ở AI-BASE `implementer` chạy không sandbox có chủ đích, reviewer tắt hook (§14.1) |
+| `~/.codex/rules/*.rules` cho một lệnh (ví dụ `curl`) chạy ngoài sandbox | `delegate-agent.ts` luôn truyền `--ignore-rules` |
 
 ---
 
