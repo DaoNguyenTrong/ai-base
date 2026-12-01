@@ -86,7 +86,7 @@ const unkept = (names: string[]) => names.filter((name) => !KEPT_SERVERS.include
 export const disabledServers = (mcpListJson: string): string[] => unkept(serverNames(mcpListJson))
 
 // --ignore-rules: a member's own execpolicy rules must not apply.
-// The implementer has no sandbox, so its hooks stay on: the Bash guard is the only check left.
+// The implementer has no sandbox, so its hooks are forced on (--enable): the Bash guard is the only check left.
 // A reviewer runs read-only with hooks off, since Codex hooks run outside the sandbox.
 export function codexArgs(role: Role, reportPath: string, disabled: string[], serena = false): string[] {
   const implementer = role === 'implementer'
@@ -97,7 +97,9 @@ export function codexArgs(role: Role, reportPath: string, disabled: string[], se
   ]
   return [
     'exec',
-    ...(implementer ? ['--dangerously-bypass-approvals-and-sandbox'] : ['--disable', 'hooks', '-s', 'read-only']),
+    ...(implementer
+      ? ['--dangerously-bypass-approvals-and-sandbox', '--enable', 'hooks']
+      : ['--disable', 'hooks', '-s', 'read-only']),
     '--ignore-rules',
     ...settings.flatMap((setting) => ['-c', setting]),
     '-C',

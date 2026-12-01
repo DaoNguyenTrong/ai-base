@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-01-delegate-agents-to-codex.md`
 
+> **Superseded 2026-12-01:** the implementer design here (sandboxed, spike-gated) was replaced by running it without a sandbox, opt-in. See the spec and `docs/process/lifecycle.md` § Delegating to Codex. The task text below is history.
+
 ## Global Constraints
 
 - Sandbox: `-s read-only` for `code-reviewer` and `business-analyst`, `--approve-for-me` (no `-s`) for `implementer`. Always `--ignore-rules`. Never any `--dangerously-*` flag.

@@ -2,7 +2,7 @@
 
 Status: **Approved** (2026-12-01, user)
 
-Updated 2026-12-01 to match the built script; every change tightens the limits.
+Updated 2026-12-01 to match the built script; the implementer change (no sandbox, opt-in) relaxes the limits for that role and is covered by the guard and the post-run checks.
 
 ## Intent
 
@@ -39,9 +39,9 @@ If `scripts/risk-tier.ts` reports tier 2 for commits Codex made, the tier 2 revi
 One script, `scripts/delegate-agent.ts <role> --brief <file>`, called by the main session directly (no Claude subagent around it). It:
 
 - tells Codex to read `.claude/agents/<role>.md` and follow it, with the names mapped by `AGENTS.md` § Codex;
-- uses `-s read-only`, `--disable hooks` and `approval_policy="never"` for reviewers; `implementer` runs with `--dangerously-bypass-approvals-and-sandbox`, hooks enabled and no `-s` (user decision 2026-12-01), only when `.claude/delegate.json` has `"implementerSandbox": "none"` (exit 2 otherwise); never `--approve-for-me`;
+- uses `-s read-only`, `--disable hooks` and `approval_policy="never"` for reviewers; `implementer` runs with `--dangerously-bypass-approvals-and-sandbox`, hooks forced on with `--enable hooks` (a member's `[features] hooks=false` cannot switch the guard off) and no `-s` (user decision 2026-12-01), only when `.claude/delegate.json` has `"implementerSandbox": "none"` (exit 2 otherwise); never `--approve-for-me`;
 - pins over the member's Codex config: `notify=[]` for every role; for reviewers also no sandbox network access, no extra writable roots and only core environment variables for shell commands;
-- always passes `--ignore-rules`, because a member's own execpolicy rules can run commands outside the sandbox;
+- always passes `--ignore-rules`, so a member's own execpolicy rules cannot allow commands the Bash guard or the brief forbid (for reviewers they could also run outside the sandbox);
 - disables every MCP server except `codegraph` and `serena` (`-c mcp_servers.<name>.enabled=false`; Codex fails to start when the flag names a server that does not exist, so it is passed only for servers found by `codex mcp list --json`), so Plane and a member's personal servers are unavailable; `serena` keeps only its read tools, and an unreadable server list stops the run;
 - writes the final report to a file with `-o`, the only thing the main session reads;
 - refuses before Codex starts (exit 2) a `.codex/config.toml` differing from `HEAD` in the working tree or index, an unreadable `git status`, and for `implementer` a dirty tree, `main`, `dev` or a detached HEAD;
@@ -66,6 +66,8 @@ Delegation is on only when `.claude/delegate.json` exists (which roles go to Cod
 - Code is sent to OpenAI; adopting teams enable this knowingly.
 
 ### First step: spike (throwaway)
+
+History: superseded by the 2026-12-01 no-sandbox decision for `implementer`; the checks below describe the sandboxed design and no longer gate it.
 
 In a separate clone, let Codex do one small task through the intended flags. All must hold:
 

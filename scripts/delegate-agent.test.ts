@@ -50,10 +50,16 @@ const MCP_LIST = JSON.stringify(
 describe('codexArgs', () => {
   test('the implementer has no sandbox, hooks stay on and rules are ignored', () => {
     const args = codexArgs('implementer', 'r.md', ['plane'])
-    expect(args.slice(0, 3)).toEqual(['exec', '--dangerously-bypass-approvals-and-sandbox', '--ignore-rules'])
+    expect(args.slice(0, 5)).toEqual([
+      'exec',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--enable',
+      'hooks',
+      '--ignore-rules',
+    ])
     const text = args.join(' ')
     expect(text).toContain('-c mcp_servers.plane.enabled=false')
-    for (const absent of ['--disable', 'hooks', '-s ', 'sandbox', 'approval_policy', 'shell_environment_policy']) {
+    for (const absent of ['--disable', '-s ', 'sandbox', 'approval_policy', 'shell_environment_policy']) {
       expect(text.replace('--dangerously-bypass-approvals-and-sandbox', '')).not.toContain(absent)
     }
   })
@@ -250,7 +256,7 @@ describe('script', () => {
     run(l)
     const [list, exec] = l.read('calls').trim().split('\n')
     expect(list).toBe('mcp list --json')
-    expect(exec).toStartWith('exec --dangerously-bypass-approvals-and-sandbox --ignore-rules ')
+    expect(exec).toStartWith('exec --dangerously-bypass-approvals-and-sandbox --enable hooks --ignore-rules ')
     expect(exec).toContain('-c mcp_servers.plane.enabled=false -c mcp_servers.my-server_2.enabled=false ')
     for (const pin of ['notify=[]', SERENA_PIN]) expect(exec).toContain(`-c ${pin} `)
     expect(exec).not.toContain('--disable')
