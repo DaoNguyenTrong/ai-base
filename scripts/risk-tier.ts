@@ -50,6 +50,9 @@ export const TIER2_PATHS: RegExp[] = [
   // Where the CI sync sends its token: the script and the config that names the server.
   /^scripts\/plane-sync(\.test)?\.ts$/i,
   /^\.claude\/plane[^/]*\.json$/i,
+  // Runs another agent on this checkout: the script picks its sandbox, the config which roles go there.
+  /^scripts\/delegate-agent(\.test)?\.ts$/i,
+  /^\.claude\/delegate[^/]*\.json$/i,
   /^\.codex\/(hooks\.json|config\.toml)$/i,
   /(^|\/)(docker-compose[^/]*\.ya?ml|Dockerfile[^/]*|\.env[^/]*)$/i,
   /(^|\/)(migrations?)\//i,

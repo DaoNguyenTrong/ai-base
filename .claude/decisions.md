@@ -10,6 +10,10 @@ Write only the **why** — the reasoning and rejected alternative. Never "what w
 
 ---
 
+### 2026-12-01 — A delegated Codex role is confined by flags and fails closed
+
+A second agent runtime brings its own member-level settings: execpolicy rules that run commands outside the sandbox, and personal MCP servers that reach Plane. So rules are always ignored, every server except code navigation is switched off, and an unreadable server list stops the run. Commits need an approval judged by a model; rejected: loosening the sandbox to make `.git` writable.
+
 ### 2026-11-25 — CI syncs work item state to Plane
 
 State kept by hand from a session drifts when PRs move elsewhere. Accepted exposure: anyone who can push a branch can read the Plane token, so it belongs to a low-privilege bot. `pull_request_target` alone would not close that; adding an environment limited to `dev` was not adopted. Failing or requiring the check is rejected: a Plane outage would block merges. The template ignores its config; an adopting project commits it, because CI reads it from the base commit. Cost: fork PRs are not synced.
