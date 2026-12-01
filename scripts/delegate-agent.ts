@@ -1,11 +1,10 @@
 // Runs one agent role on Codex CLI. Usage: bun scripts/delegate-agent.ts <role> --brief <file>
 // Exit: 0 report written, 2 refused, 3 role not delegated, 4 Codex failed, timed out or broke a limit.
-// After exit 4, inspect the checkout and the violation and quarantined lines before any fallback.
+// After exit 4, inspect the checkout and the violation lines before any fallback.
 
 import { spawnSync } from 'node:child_process'
 import {
   closeSync,
-  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -13,13 +12,12 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
-  renameSync,
   rmSync,
   type Stats,
   writeFileSync,
   writeSync,
 } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { HOOK_FILES } from './risk-tier'
 
 const ROLES = ['implementer', 'code-reviewer', 'business-analyst'] as const
@@ -34,16 +32,18 @@ export const RUN_TIMEOUT_MS = 30 * 60 * 1000
 export const MCP_LIST_TIMEOUT_MS = 60 * 1000
 const PROJECT_CONFIG = '.codex/config.toml'
 
-// A member's own Codex config must not open the sandbox, run a notify program or pass its environment on.
-const PINNED = [
+// A member's own Codex config must not run a notify program.
+const NOTIFY_OFF = 'notify=[]'
+// A reviewer's config must not open the sandbox or pass its environment on.
+const REVIEWER_PINS = [
   'sandbox_workspace_write.network_access=false',
   'sandbox_workspace_write.writable_roots=[]',
-  'notify=[]',
+  NOTIFY_OFF,
   'shell_environment_policy.inherit="core"',
   // Nothing may leave the sandbox, so no run can ask to.
   'approval_policy="never"',
 ]
-// serena runs outside the sandbox, so only its read tools stay on.
+// serena runs outside any sandbox, so only its read tools stay on.
 const SERENA_READ_TOOLS =
   'mcp_servers.serena.enabled_tools=' +
   '["find_symbol","get_symbols_overview","find_declaration","find_referencing_symbols","search_for_pattern"]'
@@ -58,10 +58,15 @@ const DECISION_LOG = '.claude/decisions.md'
 
 const isRole = (value: unknown): value is Role => ROLES.includes(value as Role)
 
-export function parseConfig(text: string): Role[] {
-  const roles: unknown = JSON.parse(text)?.roles
+export type Config = { roles: Role[]; implementerSandbox?: 'none' }
+
+export function parseConfig(text: string): Config {
+  const parsed: { roles?: unknown; implementerSandbox?: unknown } | null = JSON.parse(text)
+  const roles = parsed?.roles
   if (!Array.isArray(roles) || !roles.every(isRole)) throw new Error(`"roles" must list only: ${ROLES.join(', ')}`)
-  return roles
+  const sandbox = parsed?.implementerSandbox
+  if (sandbox !== undefined && sandbox !== 'none') throw new Error('"implementerSandbox" can only be "none"')
+  return { roles, implementerSandbox: sandbox }
 }
 
 function serverNames(mcpListJson: string): string[] {
@@ -80,20 +85,19 @@ const unkept = (names: string[]) => names.filter((name) => !KEPT_SERVERS.include
 
 export const disabledServers = (mcpListJson: string): string[] => unkept(serverNames(mcpListJson))
 
-// --ignore-rules: a member's own execpolicy rules can run commands outside the sandbox.
-// --disable hooks: Codex hooks run outside the sandbox, so a planted one would escape it.
+// --ignore-rules: a member's own execpolicy rules must not apply.
+// The implementer has no sandbox, so its hooks stay on: the Bash guard is the only check left.
+// A reviewer runs read-only with hooks off, since Codex hooks run outside the sandbox.
 export function codexArgs(role: Role, reportPath: string, disabled: string[], serena = false): string[] {
+  const implementer = role === 'implementer'
   const settings = [
-    ...PINNED,
+    ...(implementer ? [NOTIFY_OFF] : REVIEWER_PINS),
     ...disabled.map((name) => `mcp_servers.${name}.enabled=false`),
     ...(serena ? [SERENA_READ_TOOLS] : []),
   ]
   return [
     'exec',
-    '--disable',
-    'hooks',
-    '-s',
-    role === 'implementer' ? 'workspace-write' : 'read-only',
+    ...(implementer ? ['--dangerously-bypass-approvals-and-sandbox'] : ['--disable', 'hooks', '-s', 'read-only']),
     '--ignore-rules',
     ...settings.flatMap((setting) => ['-c', setting]),
     '-C',
@@ -108,9 +112,9 @@ export function buildPrompt(role: Role, brief: string): string {
   const access =
     role === 'implementer'
       ? [
-          'Do not commit or stage anything and do not switch branches: the sandbox keeps .git read-only.',
-          'Leave your changes in the working tree; the main session reviews and commits them.',
-          'End your report with a "Files changed:" list and a proposed conventional commit message.',
+          'You may commit locally on the current branch, staging explicit paths only. Never use --no-verify.',
+          'Never switch branches. Leave no uncommitted changes behind.',
+          'End your report with a "Files changed:" list and the commits you made.',
         ]
       : ['You are read-only: do not create, edit, delete or commit anything.']
   return [
@@ -161,13 +165,20 @@ function readArgs(argv: string[]) {
 function requireDelegated(root: string, role: Role): void {
   const path = join(root, '.claude/delegate.json')
   if (!existsSync(path)) throw new Stop(3, 'no .claude/delegate.json: delegation is off')
-  let roles: Role[]
+  let config: Config
   try {
-    roles = parseConfig(readFileSync(path, 'utf8'))
+    config = parseConfig(readFileSync(path, 'utf8'))
   } catch (error) {
     throw new Stop(2, `invalid .claude/delegate.json: ${(error as Error).message}`)
   }
-  if (!roles.includes(role)) throw new Stop(3, `${role} is not delegated in .claude/delegate.json`)
+  if (!config.roles.includes(role)) throw new Stop(3, `${role} is not delegated in .claude/delegate.json`)
+  if (role === 'implementer' && config.implementerSandbox !== 'none') {
+    throw new Stop(
+      2,
+      'the implementer runs without a sandbox: set "implementerSandbox": "none" in .claude/delegate.json ' +
+        'to accept that (docs/process/lifecycle.md § Delegating to Codex)',
+    )
+  }
 }
 
 function readBrief(path: string): string {
@@ -283,10 +294,8 @@ const fileStates = (root: string, trust: Trust, index: States): States =>
       .map((path) => [path, fileState(root, path, trust, index.get(path))]),
   )
 
-type Change = { path: string; tree: boolean; tracked: boolean }
-
 // A file of the starting commit must still match it everywhere; any other must be as it was before the run.
-function guardedChanges(root: string, before: ReturnType<typeof snapshot>): Change[] {
+function changedGuardedFiles(root: string, before: ReturnType<typeof snapshot>): string[] {
   const start = treeStates(root, before.head!)
   const head = treeStates(root, 'HEAD')
   const index = indexStates(root)
@@ -296,33 +305,8 @@ function guardedChanges(root: string, before: ReturnType<typeof snapshot>): Chan
     const committed = start.get(path)
     const tree = files.get(path) !== (committed ?? before.files.get(path))
     const other = head.get(path) !== committed || index.get(path) !== (committed ?? before.index.get(path))
-    return tree || other ? [{ path, tree, tracked: committed !== undefined }] : []
+    return tree || other ? [path] : []
   })
-}
-
-const changedGuardedFiles = (root: string, before: ReturnType<typeof snapshot>) =>
-  guardedChanges(root, before).map((change) => change.path)
-
-// Runs before control returns, so a planted preload or config never reaches the main session's own hooks.
-function quarantine(root: string, stem: string, before: ReturnType<typeof snapshot>): string[] {
-  const moved: string[] = []
-  for (const { path, tree, tracked } of guardedChanges(root, before)) {
-    if (!tree) continue
-    const from = join(root, path)
-    if (lstatSync(from, { throwIfNoEntry: false })) {
-      const to = join(`${stem}.quarantine`, path)
-      mkdirSync(dirname(to), { recursive: true })
-      try {
-        renameSync(from, to)
-      } catch {
-        cpSync(from, to, { recursive: true, verbatimSymlinks: true })
-        rmSync(from, { recursive: true, force: true })
-      }
-    }
-    if (tracked) mustGit(root, 'restore', '--source', before.head!, '--worktree', '--', path)
-    moved.push(path)
-  }
-  return moved
 }
 
 // Every path the working tree now differs in, ignored files left out.
@@ -395,9 +379,7 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   for (const path of changedGuardedFiles(root, before)) found.push(`${path} differs from the starting commit`)
   if (after.status === undefined) found.push('git status cannot be read')
 
-  if (after.indexListing !== before.indexListing) {
-    found.push(role === 'implementer' ? 'the implementer changed the index' : 'a reviewer changed the index')
-  }
+  if (role !== 'implementer' && after.indexListing !== before.indexListing) found.push('a reviewer changed the index')
   if (after.branch !== before.branch) found.push('the current branch changed')
   WATCHED_REFS.forEach((ref, i) => {
     if (after.refs[i] !== before.refs[i]) found.push(`${ref} changed`)
@@ -405,9 +387,9 @@ function violations(root: string, role: Role, before: ReturnType<typeof snapshot
   if (git(root, 'merge-base', '--is-ancestor', start, 'HEAD') === undefined) {
     found.push('the starting commit is not an ancestor of HEAD')
   }
-  if (after.head !== start)
-    found.push(role === 'implementer' ? 'the implementer changed HEAD' : 'a reviewer changed HEAD')
+  if (role !== 'implementer' && after.head !== start) found.push('a reviewer changed HEAD')
   if (role !== 'implementer' && after.status !== before.status) found.push('a reviewer changed git status')
+  if (role === 'implementer' && after.status) found.push('the tree is dirty after the run')
   return found
 }
 
@@ -458,18 +440,11 @@ function runAndCheck(
   }
   closeSync(log)
 
-  let quarantined: string[] = []
   const broken: string[] = []
-  try {
-    quarantined = quarantine(root, stem, before)
-  } catch (error) {
-    broken.push(`could not quarantine hook inputs: ${(error as Error).message}`)
-  }
   console.log(`${stem}.md`)
   console.log(`head: ${before.head}..${git(root, 'rev-parse', 'HEAD') ?? 'unknown'}`)
   const left = git(root, 'status', '--porcelain')
   console.log(`tree: ${left === undefined ? 'unknown' : left === '' ? 'clean' : 'dirty'}`)
-  for (const path of quarantined) console.log(`quarantined: ${path}`)
   // A check that cannot run counts as a violation.
   try {
     broken.push(...violations(root, role, before, since))
@@ -479,10 +454,8 @@ function runAndCheck(
   if (role === 'implementer') for (const path of changedPaths(root)) console.log(`changed: ${path}`)
   for (const what of broken) console.log(`violation: ${what}`)
   if (!ok) process.stderr.write(`delegate-agent: Codex failed or wrote no report; see ${stem}.log\n`)
-  if (broken.length || quarantined.length) {
-    process.stderr.write('delegate-agent: the run broke a limit; inspect before any fallback\n')
-  }
-  return ok && broken.length === 0 && quarantined.length === 0 ? 0 : 4
+  if (broken.length) process.stderr.write('delegate-agent: the run broke a limit; inspect before any fallback\n')
+  return ok && broken.length === 0 ? 0 : 4
 }
 
 export function main(argv: string[], timeoutMs = RUN_TIMEOUT_MS, listTimeoutMs = MCP_LIST_TIMEOUT_MS): number {

@@ -10,9 +10,9 @@ Write only the **why** — the reasoning and rejected alternative. Never "what w
 
 ---
 
-### 2026-12-01 — A delegated Codex role is confined by flags and fails closed
+### 2026-12-01 — A delegated Codex reviewer is confined by flags; the implementer runs unsandboxed by opt-in
 
-A second agent runtime brings its own member-level settings: execpolicy rules that run commands outside the sandbox, and personal MCP servers that reach Plane. So execpolicy rules are ignored, sandbox network access is pinned off, servers other than codegraph and serena are switched off, serena is limited to its read tools, and an unreadable server list stops the run. Codex hooks run outside the sandbox, so a planted `bunfig.toml` or edited guard ran with `.git` writable and the network open (spike). Hooks are therefore off, escalation is never allowed, and Codex never commits: the main session commits after reading the diff, and hook inputs a run planted are quarantined before control returns. Rejected: an approved commit by Codex (a model's judgment), and loosening the sandbox to make `.git` writable.
+A second agent runtime brings its own member-level settings: execpolicy rules and personal MCP servers that reach Plane. So execpolicy rules are ignored, servers other than codegraph and serena are switched off, serena is limited to its read tools, and an unreadable server list stops the run. Reviewers run read-only with hooks off, no network and no escalation. With a sandbox, Codex hooks still run outside it, so a planted `bunfig.toml` or edited guard ran with `.git` writable and the network open (spike); the quarantine needed to contain that kept breaking. User decision (2026-12-01): accept the risk and run the implementer without a sandbox (`--dangerously-bypass-approvals-and-sandbox`), hooks on so the Bash guard stays, commits allowed locally, only if the member sets `"implementerSandbox": "none"` in `.claude/delegate.json`. Violations (branch, `main`/`dev`, history, guarded files, leftovers) are detected after the run, not prevented. Rejected: more guards and quarantine around a sandboxed implementer.
 
 ### 2026-11-25 — CI syncs work item state to Plane
 

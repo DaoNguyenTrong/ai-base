@@ -83,7 +83,7 @@ The step-by-step implementation protocol (memory → live state → CodeGraph/Se
 
 ### Delegating to Codex
 
-Opt-in per checkout (`.claude/delegate.json`): the main session may run `implementer` (tier 0–1), `code-reviewer` (an added tier-2 review) and `business-analyst` on Codex CLI through `scripts/delegate-agent.ts`. Codex never commits: the main session reviews the changed paths and commits them itself. Read `docs/process/lifecycle.md` § Delegating to Codex before the first call; it also lists what the limits do not protect.
+Opt-in per checkout (`.claude/delegate.json`): the main session may run `implementer` (tier 0–1), `code-reviewer` (an added tier-2 review) and `business-analyst` on Codex CLI through `scripts/delegate-agent.ts`. `implementer` runs without a sandbox, with your full permissions, only when you set `"implementerSandbox": "none"` there; it may commit locally and is checked after the run. Reviewers stay read-only. Read `docs/process/lifecycle.md` § Delegating to Codex before the first call; it also lists what the limits do not protect.
 
 ### Commits
 
