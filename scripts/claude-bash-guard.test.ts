@@ -683,6 +683,64 @@ describe('claude-bash-guard push of the main-into-dev merge', () => {
     expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
   })
 
+  test('denies command-line config and a second remote url', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    for (const command of [
+      'git -c remote.origin.pushurl=/tmp/x.git push origin dev',
+      'git -c remote.origin.url=/tmp/x.git push origin dev',
+      'git -c url./tmp/x/.insteadOf=/tmp/y/ push origin dev',
+      'git --config-env=remote.origin.url=URL push origin dev',
+    ])
+      expect(s.verdict(command)).toContain('merge of main into dev')
+    s.must('config', '--add', 'remote.origin.url', '/tmp/second.git')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('names the pushInsteadOf rule as the reason', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.must('config', 'url./tmp/.pushInsteadOf', '/nowhere/')
+    expect(s.verdict('git push origin dev')).toContain('pushInsteadOf')
+  })
+
+  describe('fast-forward', () => {
+    function emptyDev() {
+      const s = setup()
+      const base = s.run('merge-base', 'origin/main', 'origin/dev').out.trim()
+      s.must('reset', '-q', '--hard', base)
+      s.must('push', '-q', '--force', 'origin', 'dev')
+      s.must('fetch', '-q', 'origin')
+      return s
+    }
+
+    test('allows a fast-forward of dev to main', () => {
+      const s = emptyDev()
+      s.must('merge', '-q', '--ff-only', 'origin/main')
+      expect(s.run('rev-parse', 'HEAD').out).toBe(s.run('rev-parse', 'origin/main').out)
+      expect(s.verdict('git push origin dev')).toBeNull()
+      expect(s.verdict('git push origin HEAD:dev')).toBeNull()
+    })
+
+    test('denies a fast-forward to a commit that is not in main', () => {
+      const s = emptyDev()
+      s.must('merge', '-q', '--ff-only', 'origin/main')
+      s.commit('d.txt', 'd\n')
+      expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    })
+
+    test('denies a dev that is behind the remote dev', () => {
+      const s = setup()
+      s.must('reset', '-q', '--hard', 'origin/dev~1')
+      expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    })
+
+    test('denies a push with nothing new', () => {
+      const s = emptyDev()
+      expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    })
+  })
+
   test('denies when the remote-tracking refs are missing', () => {
     const s = setup()
     s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')

@@ -14,7 +14,9 @@ Rejected: opening `dev` to all pushes (an agent could skip review and CI).
 
 Hardening (fix round 1): the push must be the only command of its Bash call (no `&&`, `;`, pipe, subshell, `bash -c`, `eval`, `env` or `cd` wrapper); `-C` and `GIT_DIR`, `GIT_WORK_TREE`, `GIT_NAMESPACE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES` and `GIT_REPLACE_REF_BASE` deny it; only `dev`/`refs/heads/dev` (and `HEAD` as source) are accepted; every check runs with `--no-replace-objects`; the remote's `main` and `dev` (`git ls-remote`, 5 s) must equal the local tracking refs; a `pushurl`, a `pushInsteadOf` rule or a non-default fetch refspec denies it.
 
-Residual: a merge can still carry arbitrary `CHANGELOG.md` content, which the guard does not read; anyone with the admin bypass can push to `dev` outside the guard; git aliases are not resolved (pre-existing). The guard is not a defence against deliberate obfuscation (`.claude/decisions.md` gaps); a merge can still carry arbitrary `CHANGELOG.md` content, and anyone with the admin bypass can push to `dev` outside the guard. `.claude/agents/pr-reviewer.md` still mentions a `chore/reconcile-main-*` PR (harmless, outside this task's files).
+Fix round 2: a `-c` or `--config-env` option, or a second `remote.<r>.url`, denies the push; a dev that only fast-forwards to `<remote>/main` (nothing of its own) is allowed.
+
+Residual: a merge can still carry arbitrary `CHANGELOG.md` content, which the guard does not read; anyone with the admin bypass can push to `dev` outside the guard; git aliases are not resolved (pre-existing). The guard is not a defence against deliberate obfuscation (`.claude/decisions.md` gaps). `.claude/agents/pr-reviewer.md` still mentions a `chore/reconcile-main-*` PR (harmless, outside this task's files).
 
 ### 2026-12-01 - Some roles may run on Codex CLI, opt-in
 

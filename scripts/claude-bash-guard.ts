@@ -604,6 +604,7 @@ function checkGit(args: string[], env: string[], context: GuardContext): string 
     } else if (/^--(git-dir|work-tree|namespace|super-prefix|attr-source)=/.test(arg)) redirected = true
   }
   if (configs.some(isHooksPath)) return REASON.hooks
+  const hasConfig = configs.length > 0
   let root: string | null | undefined
   const isRoot = (path: string) => {
     if (!isAbsolute(path) && !path.split('/').includes('..')) return false
@@ -620,7 +621,7 @@ function checkGit(args: string[], env: string[], context: GuardContext): string 
         (remote, source) =>
           redirected || !context.reconcile
             ? REASON.longLivedPush
-            : !context.sole || env.some((name) => GIT_LOCATION_ENV.includes(name))
+            : !context.sole || hasConfig || env.some((name) => GIT_LOCATION_ENV.includes(name))
               ? REASON.reconcile
               : context.reconcile(dir, remote, source),
       )
@@ -762,18 +763,24 @@ function gitRun(dir: string, ...args: string[]): GitResult {
 
 const CHANGELOG = 'CHANGELOG.md'
 
+const INSTEAD_OF = 'A url.*.pushInsteadOf rule can redirect the push, so it is not allowed here. ' + REASON.reconcile
+
 // The remote's real main and dev must equal the local tracking refs, and the remote must be plain.
-function remoteIsTrusted(dir: string, remote: string, main: string, tip: string): boolean {
+// Returns the deny reason, or null when the remote is trusted.
+function remoteDenial(dir: string, remote: string, main: string, tip: string): string | null {
   const ok = (r: GitResult) => (r.code === 0 ? r.out : null)
-  if (GIT_LOCATION_ENV.some((name) => process.env[name])) return false
-  if (gitRun(dir, 'config', '--get-all', `remote.${remote}.pushurl`).code !== 1) return false
-  if (gitRun(dir, 'config', '--get-regexp', '^url\\..*\\.pushinsteadof$').code !== 1) return false
+  if (GIT_LOCATION_ENV.some((name) => process.env[name])) return REASON.reconcile
+  if (gitRun(dir, 'config', '--get-all', `remote.${remote}.pushurl`).code !== 1) return REASON.reconcile
+  if (gitRun(dir, 'config', '--get-regexp', '^url\\..*\\.pushinsteadof$').code !== 1) return INSTEAD_OF
+  const urls = ok(gitRun(dir, 'config', '--get-all', `remote.${remote}.url`))
+  if (!urls || urls.split('\n').length !== 1) return REASON.reconcile
   const fetch = ok(gitRun(dir, 'config', '--get-all', `remote.${remote}.fetch`))
-  if (fetch !== `+refs/heads/*:refs/remotes/${remote}/*`) return false
+  if (fetch !== `+refs/heads/*:refs/remotes/${remote}/*`) return REASON.reconcile
   const listed = ok(gitRun(dir, 'ls-remote', remote, 'refs/heads/main', 'refs/heads/dev'))
-  if (!listed) return false
+  if (!listed) return REASON.reconcile
   const heads = new Map(listed.split('\n').map((line) => line.split('\t').reverse() as [string, string]))
-  return heads.get('refs/heads/main') === main && heads.get('refs/heads/dev') === tip && heads.size === 2
+  const same = heads.get('refs/heads/main') === main && heads.get('refs/heads/dev') === tip && heads.size === 2
+  return same ? null : REASON.reconcile
 }
 
 // Fail closed: any git error, missing ref or unexpected shape returns REASON.reconcile.
@@ -786,10 +793,17 @@ export function reconcileReason(dir: string, remote: string, source: string): st
   const tip = commit(`refs/remotes/${remote}/dev`)
   const src = commit(source)
   if (!main || !tip || !src) return REASON.reconcile
-  if (!remoteIsTrusted(dir, remote, main, tip)) return REASON.reconcile
-  const listed = ok(gitRun(dir, 'rev-list', src, '--not', tip, main))
-  if (!listed) return REASON.reconcile
-  const pushed = listed.split('\n')
+  const denied = remoteDenial(dir, remote, main, tip)
+  if (denied) return denied
+  const range = gitRun(dir, 'rev-list', src, '--not', tip, main)
+  if (range.code !== 0) return REASON.reconcile
+  if (range.out === '') {
+    // Fast-forward: dev had nothing of its own, so `git merge origin/main` only moved it up the main line.
+    const inMain = gitRun(dir, 'merge-base', '--is-ancestor', src, main).code === 0
+    const fromTip = gitRun(dir, 'merge-base', '--is-ancestor', tip, src).code === 0
+    return inMain && fromTip && src !== tip ? null : REASON.reconcile
+  }
+  const pushed = range.out.split('\n')
   for (const sha of pushed) {
     const fields = ok(gitRun(dir, 'rev-list', '--parents', '-n', '1', sha))?.split(' ')
     if (fields?.length !== 3 || fields[0] !== sha) return REASON.reconcile
