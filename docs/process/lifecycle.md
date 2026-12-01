@@ -231,13 +231,84 @@ The path and marker lists for each tier live only in `scripts/risk-tier.ts`. The
 - Each phase runs in a fresh session, continuing from the plan's ledger (`.superpowers/sdd/<plan>/progress.md`).
 - The orchestrator decides; the main session does not change its own model.
 
+### Delegating to Codex
+
+Off unless `.claude/delegate.json` exists; without it everything runs on Claude. When it is on, this rule overrides a member's "implementer runs on Sonnet" default, and the "on Sonnet" of the tier 1 row above, for the delegated work. Code, and whatever else Codex reads, is sent to OpenAI: enable it knowingly.
+
+**Enabling** (per member):
+
+1. Copy `.claude/delegate.example.json` to `.claude/delegate.json` (gitignored) and keep only the roles to delegate.
+2. Log in to Codex with your own account.
+3. To delegate `implementer`, add `"implementerSandbox": "none"` to `.claude/delegate.json` and trust the Bash guard hook in Codex with `/hooks` (`.codex/hooks.json`). The first is your acceptance that this role runs without a sandbox (see below); the second is required, since an untrusted hook means no guard at all. The example file leaves the setting out on purpose. Reviewers need neither.
+
+**Who does what**
+
+| Work | Runs on | Reviewed by |
+|---|---|---|
+| Tier 0–1 plan task or S fix | Codex `implementer` | As the tier table says; `pr-reviewer` stays on Claude Sonnet |
+| Tier 2 task | Claude `implementer` | Claude Opus as above, **plus** Codex `code-reviewer` |
+| PRD, persona or release-plan review, feature request | Codex `business-analyst` | The main session reads the report |
+
+If `scripts/risk-tier.ts` reports tier 2 for the changes Codex made, the tier 2 reviews apply to them. The Codex review adds findings; it never replaces the Opus verdict. No other role is delegated.
+
+**Never delegate** a task that edits `.claude/` (other than `.claude/decisions.md`), `.codex/`, `.agents/`, `node_modules`, `.env*`, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts`, `scripts/test-gate.sh` or a hook file (the `HOOK_FILES` list in `scripts/risk-tier.ts`: configs and scripts a git or Bash guard hook runs or reads, including every `package.json` and `tsconfig*.json`): the run would end in exit 4.
+
+**The call.** The main session runs it itself, with no Claude subagent around it:
+
+```bash
+bun scripts/delegate-agent.ts <implementer|code-reviewer|business-analyst> --brief <file>
+```
+
+- The brief is the one the Claude agent would get.
+- Run it with the Bash tool's `run_in_background` and wait for it to finish. A killed script runs no checks.
+- `implementer` needs `"implementerSandbox": "none"` in `.claude/delegate.json` (otherwise exit 2), a clean tree and a branch other than `main` or `dev`. It may commit locally on that branch, staging explicit paths and never with `--no-verify`; it must not switch branches, push, open a PR or call Plane, and it ends its report with a "Files changed:" list and the commits it made. The main session reads the diff of those commits. Push and PR stay with the main session.
+- Reviewers are read-only.
+- A run is stopped after 30 minutes. Do not write to the watched paths below while it runs: the write is counted against the run.
+- stdout gives the report path (under `verify-output/delegate/`), `head: <before>..<after>`, `tree: clean|dirty`, any `violation:` lines and, for `implementer`, one `changed: <path>` line per path left uncommitted. After exit 0 the main session reads the report and the diff of the changed paths, not the log.
+
+| Exit | Meaning | Then |
+|---|---|---|
+| 0 | Report written, no violation found | Read the report |
+| 2 | Refused before Codex started: usage, config, brief or checkout state, including an unreadable `git status` | Fix what the message names, or use the Claude agent and say so |
+| 3 | Role not delegated | Use the Claude agent and say so |
+| 4 | Codex missing, failed, out of quota, timed out, wrote no report, or broke a limit | **Inspect first**, then use the Claude agent and say so |
+
+**After exit 4**, before any fallback, read the `violation:` lines, `head:`, `tree:` and the log (the report path with `.log`): an `implementer` may have committed or left edits. A violation is never ignored, even when the report looks good: find out what was written, and undo it or take it to the human who owns the area.
+
+**After a violation**, look at the changed files with the Read tool first, and run no further command that goes through a hook until you have.
+
+**What a run is held to**
+
+- `--ignore-rules` for every role and no `--approve-for-me`.
+- Reviewers: `-s read-only`, `--disable hooks` and `approval_policy="never"`, pinned over the member's Codex config: no sandbox network access, no extra writable roots, no `notify` program, only core environment variables for shell commands.
+- `implementer`: `--dangerously-bypass-approvals-and-sandbox`, no sandbox at all, with Codex hooks **on** (the Bash guard hook, `.codex/hooks.json`, is the only check left, and only for the git and `gh` commands it parses) and `notify=[]`. The member accepts this per checkout with `"implementerSandbox": "none"`; the user accepted it for the template on 2026-12-01.
+- Every MCP server `codex mcp list` reports is off except `codegraph` and `serena`, and `serena` keeps only read tools. If the list cannot be read, Codex is not started.
+- A `.codex/config.toml` whose working tree or index copy differs from `HEAD` (untracked and ignored included) refuses the run.
+- `codex mcp list` is stopped after 60 seconds.
+- Violations, checked after the run:
+  - a write under `.claude/`, `.codex/`, `.agents/`, `node_modules/` or to a `.env*` file, except under `verify-output/` (`implementer` may write `.claude/decisions.md`);
+  - a hook file, `scripts/delegate-agent.ts`, `scripts/risk-tier.ts` or `scripts/test-gate.sh`, `.codex/hooks.json` or `.claude/settings*.json` created, deleted or changed in the working tree, the index or `HEAD`, compared with the starting commit, or, for a file not in that commit, with its state before the run;
+  - a changed current branch, `main` or `dev`; a starting commit no longer in `HEAD`'s history;
+  - for a reviewer, a changed `HEAD`, index or `git status`; for `implementer`, a dirty tree after the run (leftovers: it must commit its work). Commits are allowed;
+  - an unreadable `git status`, or a check that cannot run.
+- Detection only: the implementer's checks run after it has finished. A reviewer run exits 4 while, for example, `lefthook.yml`, the guard or `scripts/test-gate.sh` has uncommitted edits.
+
+**Residual risks**
+
+- `implementer` runs with the member's full permissions, network and files. It can read secrets in `~`, use the member's `gh` and git credentials and reach the network; the Bash guard limits only the git and `gh` commands it parses, and detection happens after the run. Enable it only knowingly, per member.
+- Spike (2026-12-01): with a sandbox, Codex hooks still run outside it, so a planted `bunfig.toml` or an edited guard ran with `.git` writable and the network open. Containing that needed a quarantine that reviews kept breaking, so the decision went to no sandbox rather than more guards.
+- If the hook is not trusted with `/hooks`, the `implementer` run has no guard at all.
+- Not detected: `.env*` writes under `verify-output/`, changes inside `.git/` other than the index, `HEAD` and the watched branches, hook files under `verify-output/`, deletion of a `.env*` file outside the watched directories, writes through a symlink that leaves the tree, writes by a process that outlives Codex. Nothing checks that `.claude/decisions.md` was only appended to.
+- The implementer inherits the caller's environment variables, including any tokens.
+- Tools from Codex plugins or connectors were not checked.
+
 ## 3. Gates Between Stages
 
 - **Do not enter a later stage until the earlier one is approved, story by story:** a story enters a sprint only when it meets the DoR (§ Definition of Ready and Done). The PRD, the release plan and the architecture runway are still gates for the whole module. Exception: a security-sensitive module may write its tech doc in parallel with UI design when the PO and Tech lead allow it and the scope of the exception is recorded in the module's document.
 - **Business questions that arise in a later stage go back to the PRD**, edited by `product-manager`, not decided where found. Technical questions belong to `tech-lead`.
 - **Changes after approval:** editing a PRD returns it to *In review* and requires re-examining the affected design, tech doc and plan. Affected documents also return to *In review* and raise their version; a tech doc does so per release (§ Architecture runway). Exception: filling or fixing the link and metadata rows (*Design*, *Plan*, *Updated*) is not a change.
 - **After 3 fix rounds on a PR that still does not pass:** `pr-reviewer` returns `ESCALATE`, naming the document to rethink (PRD, design or plan). There is no 4th fix round.
-- **Human-gated areas:** authentication, tokens, cookies, sessions, permissions, tenant/data isolation, API keys, `.claude/`, `.github/`, `AGENTS.md`, CI and Lefthook config, `scripts/risk-tier.ts`, `scripts/plane-sync.ts`, DB migrations, deployment config, signing and release config, edits or deletions of existing `.claude/decisions.md` entries or a `Supersedes:` line, plus <!-- TODO(stack): product-specific sensitive areas (e.g. payment flows, encryption keys, webhook secrets) -->. `pr-reviewer` does not merge these PRs; they are merged by the human approver of the area (`AGENTS.md` § Team Roles).
+- **Human-gated areas:** authentication, tokens, cookies, sessions, permissions, tenant/data isolation, API keys, `.claude/`, `.github/`, `AGENTS.md`, CI and Lefthook config, `scripts/risk-tier.ts`, `scripts/plane-sync.ts`, `scripts/delegate-agent.ts`, `.claude/delegate*.json`, DB migrations, deployment config, signing and release config, edits or deletions of existing `.claude/decisions.md` entries or a `Supersedes:` line, plus <!-- TODO(stack): product-specific sensitive areas (e.g. payment flows, encryption keys, webhook secrets) -->. `pr-reviewer` does not merge these PRs; they are merged by the human approver of the area (`AGENTS.md` § Team Roles).
 
 ## 4. Design Deviations During Implementation
 

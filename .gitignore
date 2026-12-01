@@ -46,3 +46,5 @@ verify-output/
 
 # Plane config. A project that adopts Plane removes this line and commits the file: CI reads it from dev (README.md).
 .claude/plane.json
+# Delegation to Codex is per member (each has their own login); copy .claude/delegate.example.json to enable it.
+.claude/delegate.json

@@ -81,6 +81,10 @@ The step-by-step implementation protocol (memory → live state → CodeGraph/Se
 
 **Worktrees** lack every gitignored file; read `.claude/reference/worktrees.md` before creating or working in one.
 
+### Delegating to Codex
+
+Opt-in per checkout (`.claude/delegate.json`): the main session may run `implementer` (tier 0–1), `code-reviewer` (an added tier-2 review) and `business-analyst` on Codex CLI through `scripts/delegate-agent.ts`. `implementer` runs without a sandbox, with your full permissions, only when you set `"implementerSandbox": "none"` there; it may commit locally and is checked after the run. Reviewers stay read-only. Read `docs/process/lifecycle.md` § Delegating to Codex before the first call; it also lists what the limits do not protect.
+
 ### Commits
 
 - A question is not an order to commit — "is this ready?" or "what changed?" gets an answer, not a commit.

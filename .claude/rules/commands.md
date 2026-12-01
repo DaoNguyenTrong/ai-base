@@ -20,6 +20,7 @@ bun scripts/check-comments.ts                 # comment-length check over the tr
 bun scripts/check-personas.ts                 # personas Approved before any module PRD
 bun scripts/check-prd-approval.ts             # review-before-approval order in PRD change logs
 bun scripts/check-release-plan.ts             # release plans match their PRD; sprint plans have an approved one
+bun scripts/delegate-agent.ts <role> --brief <file>   # run a role on Codex (lifecycle.md § Delegating to Codex)
 ```
 
 ## Build

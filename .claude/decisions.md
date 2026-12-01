@@ -10,6 +10,10 @@ Write only the **why** — the reasoning and rejected alternative. Never "what w
 
 ---
 
+### 2026-12-01 — A delegated Codex reviewer is confined by flags; the implementer runs unsandboxed by opt-in
+
+A second agent runtime brings its own member-level settings: execpolicy rules and personal MCP servers that reach Plane. So execpolicy rules are ignored, servers other than codegraph and serena are switched off, serena is limited to its read tools, and an unreadable server list stops the run. Reviewers run read-only with hooks off, no network and no escalation. With a sandbox, Codex hooks still run outside it, so a planted `bunfig.toml` or edited guard ran with `.git` writable and the network open (spike); the quarantine needed to contain that kept breaking. User decision (2026-12-01): accept the risk and run the implementer without a sandbox (`--dangerously-bypass-approvals-and-sandbox`), hooks on so the Bash guard stays, commits allowed locally, only if the member sets `"implementerSandbox": "none"` in `.claude/delegate.json`. Violations (branch, `main`/`dev`, history, guarded files, leftovers) are detected after the run, not prevented. Rejected: more guards and quarantine around a sandboxed implementer.
+
 ### 2026-11-25 — CI syncs work item state to Plane
 
 State kept by hand from a session drifts when PRs move elsewhere. Accepted exposure: anyone who can push a branch can read the Plane token, so it belongs to a low-privilege bot. `pull_request_target` alone would not close that; adding an environment limited to `dev` was not adopted. Failing or requiring the check is rejected: a Plane outage would block merges. The template ignores its config; an adopting project commits it, because CI reads it from the base commit. Cost: fork PRs are not synced.
