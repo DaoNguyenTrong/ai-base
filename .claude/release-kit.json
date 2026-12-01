@@ -10,8 +10,7 @@
     "mandatory": "scripts/test-gate.sh"
   },
   "changelogPath": "CHANGELOG.md",
-  "devWrites": "pr",
-  "devMergeCommand": "/git-accept",
+  "devWrites": "push",
   "pushAfterRebase": "force-with-lease",
   "prExtraSections": [
     "Requirements",

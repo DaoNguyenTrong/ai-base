@@ -2,7 +2,8 @@ import { afterAll, describe, expect, test } from 'bun:test'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { type GuardContext, check as checkIn } from './claude-bash-guard'
+import { writeFileSync } from 'node:fs'
+import { type GuardContext, check as checkIn, gitContext } from './claude-bash-guard'
 
 // The guard asks git for the current branch and the repo root; the tables run against this fixed one.
 const contextOn = (branch: string | null): GuardContext => ({
@@ -392,6 +393,198 @@ describe('claude-bash-guard push without a refspec', () => {
     }
     expect(checkIn('git push origin feature/x', context)).toBeNull()
     expect(checkIn('git push --tags', context)).toBeNull()
+  })
+})
+
+describe('claude-bash-guard push of the main-into-dev merge', () => {
+  const roots: string[] = []
+  afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 't',
+    GIT_AUTHOR_EMAIL: 't@t',
+    GIT_COMMITTER_NAME: 't',
+    GIT_COMMITTER_EMAIL: 't@t',
+  }
+
+  // A bare origin and a clone whose main holds a release commit that dev has not merged yet.
+  function setup() {
+    const root = mkdtempSync(join(tmpdir(), 'bash-guard-reconcile-'))
+    roots.push(root)
+    const work = join(root, 'work')
+    const run = (dir: string, ...args: string[]) => {
+      const proc = Bun.spawnSync(['git', '-C', dir, ...args], { env, stderr: 'pipe' })
+      return { code: proc.exitCode, out: proc.stdout.toString() }
+    }
+    const must = (...args: string[]) => {
+      const result = run(work, ...args)
+      if (result.code !== 0) throw new Error(`git ${args.join(' ')} failed`)
+    }
+    const write = (name: string, text: string) => writeFileSync(join(work, name), text)
+    const commit = (name: string, text: string) => {
+      write(name, text)
+      must('add', name)
+      must('commit', '-q', '-m', `edit ${name}`)
+    }
+    run(root, 'init', '-q', '--bare', '-b', 'main', 'origin.git')
+    run(root, 'init', '-q', '-b', 'main', 'work')
+    must('remote', 'add', 'origin', join(root, 'origin.git'))
+    write('CHANGELOG.md', 'one\n')
+    commit('a.txt', 'a\n')
+    must('push', '-q', 'origin', 'main')
+    must('switch', '-q', '-c', 'dev')
+    commit('c.txt', 'c\n')
+    must('push', '-q', 'origin', 'dev')
+    must('switch', '-q', 'main')
+    commit('b.txt', 'b\n')
+    must('push', '-q', 'origin', 'main')
+    must('switch', '-q', 'dev')
+    const verdict = (command: string) => checkIn(command, gitContext(work))
+    return { must, run: (...args: string[]) => run(work, ...args), write, commit, verdict, work }
+  }
+
+  test('allows a clean merge of main into dev, in every supported spelling', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    for (const command of [
+      'git push origin dev',
+      'git push -u origin dev',
+      'git push origin HEAD:dev',
+      'git push origin dev:dev',
+      'git push origin refs/heads/dev',
+      'git push origin HEAD:refs/heads/dev',
+    ])
+      expect(s.verdict(command)).toBeNull()
+  })
+
+  test('allows HEAD:dev from another branch holding the merge', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.must('switch', '-q', '-c', 'chore/x')
+    expect(s.verdict('git push origin HEAD:dev')).toBeNull()
+  })
+
+  test('allows a merge whose only hand-resolved conflict is CHANGELOG.md', () => {
+    const s = setup()
+    s.must('switch', '-q', 'main')
+    s.commit('CHANGELOG.md', 'main side\n')
+    s.must('push', '-q', 'origin', 'main')
+    s.must('switch', '-q', 'dev')
+    s.commit('CHANGELOG.md', 'dev side\n')
+    s.must('push', '-q', 'origin', 'dev')
+    expect(s.run('merge', '--no-ff', '-m', 'Merge main', 'origin/main').code).not.toBe(0)
+    s.write('CHANGELOG.md', 'both\n')
+    s.must('add', 'CHANGELOG.md')
+    s.must('commit', '-q', '--no-edit')
+    expect(s.verdict('git push origin dev')).toBeNull()
+  })
+
+  test('denies a merge that also edits another file', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '--no-commit', 'origin/main')
+    s.write('extra.txt', 'sneaky\n')
+    s.must('add', 'extra.txt')
+    s.must('commit', '-q', '-m', 'Merge main')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies a conflict resolved by hand in a file other than CHANGELOG.md', () => {
+    const s = setup()
+    s.must('switch', '-q', 'main')
+    s.commit('c.txt', 'main side\n')
+    s.must('push', '-q', 'origin', 'main')
+    s.must('switch', '-q', 'dev')
+    s.commit('c.txt', 'dev side\n')
+    s.run('merge', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.write('c.txt', 'both\n')
+    s.must('add', 'c.txt')
+    s.must('commit', '-q', '--no-edit')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies a plain commit, a merge of a branch not in main, and nothing to push', () => {
+    const s = setup()
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    s.commit('d.txt', 'd\n')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    s.must('switch', '-q', '-c', 'feature/y', 'origin/dev')
+    s.commit('e.txt', 'e\n')
+    s.must('switch', '-q', 'dev')
+    s.must('reset', '-q', '--hard', 'origin/dev')
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge feature', 'feature/y')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies a merge plus a trailing plain commit', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.commit('d.txt', 'd\n')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies merges whose parents are not a main commit into dev', () => {
+    const s = setup()
+    const forge = (first: string, second: string) => {
+      const sha = s.run('commit-tree', '-p', first, '-p', second, '-m', 'forged', `${first}^{tree}`).out.trim()
+      s.must('reset', '-q', '--hard', sha)
+    }
+    s.commit('d.txt', 'd\n')
+    s.must('push', '-q', 'origin', 'dev')
+    forge('origin/dev', 'origin/dev~1')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+    s.must('reset', '-q', '--hard', 'origin/dev')
+    forge('origin/main', 'origin/main~1')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies conflict markers committed in a file other than CHANGELOG.md', () => {
+    const s = setup()
+    s.must('switch', '-q', 'main')
+    s.commit('c.txt', 'main side\n')
+    s.must('push', '-q', 'origin', 'main')
+    s.must('switch', '-q', 'dev')
+    s.commit('c.txt', 'dev side\n')
+    s.run('merge', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.must('add', 'c.txt')
+    s.must('commit', '-q', '--no-edit')
+    expect(s.verdict('git push origin dev')).toContain('merge of main into dev')
+  })
+
+  test('denies force forms, other refspecs, tags, deletes and main even with a valid merge', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    for (const command of [
+      'git push --force origin dev',
+      'git push -f origin dev',
+      'git push origin +dev',
+      'git push --force-with-lease origin dev',
+      'git push origin dev feature/x',
+      'git push origin dev main',
+      'git push --tags origin dev',
+      'git push --delete origin dev',
+      'git push origin :dev',
+      'git push origin main',
+      'git push origin HEAD:main',
+      'git push origin feature/x:dev',
+      'git push --no-verify origin dev',
+      'git push origin dev:main',
+      'git push',
+      'git push origin',
+      'git push nowhere dev',
+      'git --git-dir=/tmp/x push origin dev',
+    ])
+      expect(s.verdict(command)).not.toBeNull()
+  })
+
+  test('denies when the remote-tracking refs are missing', () => {
+    const s = setup()
+    s.must('merge', '-q', '--no-ff', '-m', 'Merge main', 'origin/main')
+    s.must('update-ref', '-d', 'refs/remotes/origin/dev')
+    expect(s.verdict('git push origin dev')).toContain('git fetch')
+    s.must('fetch', '-q', 'origin')
+    expect(s.verdict('git push origin dev')).toBeNull()
+    s.must('update-ref', '-d', 'refs/remotes/origin/main')
+    expect(s.verdict('git push origin dev')).toContain('git fetch')
   })
 })
 

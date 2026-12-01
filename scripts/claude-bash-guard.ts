@@ -12,7 +12,12 @@ const REASON = {
     '`git push --force-with-lease`.',
   longLivedPush:
     'Never push to main or dev directly: dev changes only through a reviewed PR (pr-reviewer, /git-accept) ' +
-    'and main only through release-kit:git-release. Push your branch and open a PR.',
+    'and main only through release-kit:git-release. Push your branch and open a PR. The one exception is a ' +
+    'push of the post-release merge of main into dev.',
+  reconcile:
+    'A push to dev is allowed only as the post-release merge of main into dev: fetch first ' +
+    '(`git fetch origin`), then `git merge origin/main` on dev (a clean merge; only CHANGELOG.md may be ' +
+    'resolved by hand), then `git push origin dev` with no force flag. Anything else goes through a PR.',
   push:
     'git push may target only feature/*, fix/*, chore/*, hotfix/* or release/* branches (HEAD is the current ' +
     'branch) and v* tags, with -u, --dry-run, -q, -v, -o, --delete, --tags, --force-with-lease or ' +
@@ -54,6 +59,8 @@ export type GuardContext = {
   cwd: string
   currentBranch(dir: string): string | null
   repoRoot(dir: string): string | null
+  // Null when pushing `source` to dev of `remote` is a pure merge of main into dev; else why not.
+  reconcile?(dir: string, remote: string, source: string): string | null
 }
 
 type Input = 'pipe' | 'heredoc' | 'herestring' | null
@@ -426,7 +433,23 @@ function checkDestination(ref: string, deletes: boolean, currentBranch: () => st
   return ALLOWED_BRANCH.test(target) ? null : REASON.push
 }
 
-function checkPush(args: string[], currentBranch: () => string | null): string | null {
+const DEV_REF = /^(refs\/)?(heads\/)?dev$/
+
+// A push of dev to dev (`dev`, `dev:dev`, `HEAD:dev`, refs/heads/ forms), the only shape the exception covers.
+function devPushSource(refspec: string): string | null {
+  const colon = refspec.indexOf(':')
+  if (colon < 0) return DEV_REF.test(refspec) ? 'refs/heads/dev' : null
+  const source = refspec.slice(0, colon)
+  if (!DEV_REF.test(refspec.slice(colon + 1))) return null
+  if (source === 'HEAD') return 'HEAD'
+  return DEV_REF.test(source) ? 'refs/heads/dev' : null
+}
+
+function checkPush(
+  args: string[],
+  currentBranch: () => string | null,
+  reconcile: (remote: string, source: string) => string | null,
+): string | null {
   const { options, positionals } = parseArgs(args, {
     shortValue: 'o',
     longValue: ['repo', 'receive-pack', 'exec', 'push-option'],
@@ -434,6 +457,7 @@ function checkPush(args: string[], currentBranch: () => string | null): string |
   })
   let deleting = false
   let tags = false
+  let lease = false
   for (const option of options) {
     const name = option.long ? pushOption(option.name) : option.name
     if (name === 'force' || name === 'mirror' || name === 'f') return REASON.force
@@ -442,8 +466,11 @@ function checkPush(args: string[], currentBranch: () => string | null): string |
     if (!allowed) return REASON.push
     deleting ||= name === 'delete' || name === 'd'
     tags ||= name === 'tags'
+    lease ||= name === 'force-with-lease' || name === 'force-if-includes'
   }
   const refspecs = positionals.slice(1)
+  const devSource = refspecs.length === 1 && !deleting && !tags && !lease ? devPushSource(refspecs[0]) : null
+  if (devSource !== null) return reconcile(positionals[0], devSource)
   if (refspecs.length === 0) {
     if (tags && !deleting) return null
     return deleting ? REASON.push : checkDestination('HEAD', false, currentBranch)
@@ -548,6 +575,7 @@ function checkConfig(args: string[]): string | null {
 function checkGit(args: string[], env: string[], context: GuardContext): string | null {
   let dir = context.cwd
   const configs: string[] = []
+  let redirected = false
   let i = 0
   for (; i < args.length && args[i].startsWith('-'); i++) {
     const arg = args[i]
@@ -555,7 +583,10 @@ function checkGit(args: string[], env: string[], context: GuardContext): string 
     else if (arg.startsWith('-c')) configs.push(arg.slice(2))
     else if (arg.startsWith('--config-env=')) configs.push(arg.slice('--config-env='.length))
     else if (arg === '-C') dir = resolve(dir, args[++i] ?? '')
-    else if (['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source'].includes(arg)) i++
+    else if (['--git-dir', '--work-tree', '--namespace', '--super-prefix', '--attr-source'].includes(arg)) {
+      redirected = true
+      i++
+    } else if (/^--(git-dir|work-tree|namespace|super-prefix|attr-source)=/.test(arg)) redirected = true
   }
   if (configs.some(isHooksPath)) return REASON.hooks
   let root: string | null | undefined
@@ -568,7 +599,12 @@ function checkGit(args: string[], env: string[], context: GuardContext): string 
   switch (args[i]) {
     case 'push':
       if (configs.some(isPushConfig) || env.some((name) => name.startsWith('GIT_CONFIG'))) return REASON.push
-      return checkPush(rest, () => context.currentBranch(dir))
+      return checkPush(
+        rest,
+        () => context.currentBranch(dir),
+        (remote, source) =>
+          redirected || !context.reconcile ? REASON.longLivedPush : context.reconcile(dir, remote, source),
+      )
     case 'commit':
       return checkCommit(rest, isRoot)
     case 'add':
@@ -697,6 +733,48 @@ function git(dir: string, ...args: string[]): string | null {
   return proc.exitCode === 0 ? proc.stdout.toString().trim() : null
 }
 
+type GitResult = { code: number; out: string }
+
+function gitRun(dir: string, ...args: string[]): GitResult {
+  const proc = Bun.spawnSync(['git', '-C', dir, ...args], { stderr: 'ignore' })
+  return { code: proc.exitCode, out: proc.stdout.toString().trim() }
+}
+
+const CHANGELOG = 'CHANGELOG.md'
+
+// Fail closed: any git error, missing ref or unexpected shape returns REASON.reconcile.
+export function reconcileReason(dir: string, remote: string, source: string): string | null {
+  const ok = (r: GitResult) => (r.code === 0 ? r.out : null)
+  const commit = (ref: string) => ok(gitRun(dir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`))
+  const remotes = ok(gitRun(dir, 'remote'))?.split('\n') ?? []
+  if (!remotes.includes(remote)) return REASON.reconcile
+  const main = commit(`refs/remotes/${remote}/main`)
+  const tip = commit(`refs/remotes/${remote}/dev`)
+  const src = commit(source)
+  if (!main || !tip || !src) return REASON.reconcile
+  const listed = ok(gitRun(dir, 'rev-list', src, '--not', tip, main))
+  if (!listed) return REASON.reconcile
+  const pushed = listed.split('\n')
+  for (const sha of pushed) {
+    const fields = ok(gitRun(dir, 'rev-list', '--parents', '-n', '1', sha))?.split(' ')
+    if (fields?.length !== 3 || fields[0] !== sha) return REASON.reconcile
+    const [, first, second] = fields
+    if (first !== tip && !pushed.includes(first)) return REASON.reconcile
+    if (gitRun(dir, 'merge-base', '--is-ancestor', second, main).code !== 0) return REASON.reconcile
+    const merged = gitRun(dir, 'merge-tree', '--write-tree', '--name-only', first, second)
+    if (merged.code !== 0 && merged.code !== 1) return REASON.reconcile
+    const [expected, ...rest] = merged.out.split('\n')
+    const conflicted = rest.slice(0, rest.indexOf('') < 0 ? rest.length : rest.indexOf(''))
+    if (merged.code === 1 && conflicted.some((path) => path !== CHANGELOG)) return REASON.reconcile
+    const actual = ok(gitRun(dir, 'rev-parse', '--verify', `${sha}^{tree}`))
+    if (!expected || !actual) return REASON.reconcile
+    const changed = gitRun(dir, 'diff-tree', '-r', '--name-only', expected, actual)
+    if (changed.code !== 0 || changed.out.split('\n').some((path) => path !== '' && path !== CHANGELOG))
+      return REASON.reconcile
+  }
+  return null
+}
+
 export function gitContext(cwd: string): GuardContext {
   return {
     cwd,
@@ -705,6 +783,7 @@ export function gitContext(cwd: string): GuardContext {
       return branch && branch !== 'HEAD' ? branch : null
     },
     repoRoot: (dir) => git(dir, 'rev-parse', '--show-toplevel'),
+    reconcile: reconcileReason,
   }
 }
 
